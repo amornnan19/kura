@@ -152,12 +152,51 @@ async fn list_connections(State(s): State<Shared>) -> ApiResult {
         .connections
         .iter()
         .map(|c| {
-            let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
+            let mut v = public_connection(c);
             v["connected"] = json!(open.contains_key(&c.id));
             v
         })
         .collect();
     Ok(Json(json!({ "connections": conns, "groups": saved.groups })))
+}
+
+/// Connection JSON for the browser: never carries the password, only `has_password`.
+fn public_connection(c: &store::Connection) -> Value {
+    let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("password");
+        o.insert("has_password".into(), json!(!c.password.is_empty()));
+    }
+    v
+}
+
+/// Body of create/update/test: a connection plus the request-only `clear_password` flag.
+#[derive(Deserialize)]
+struct ConnectionBody {
+    #[serde(flatten)]
+    conn: store::Connection,
+    #[serde(default)]
+    clear_password: bool,
+}
+
+/// Password to store on update: empty keeps the stored one, `clear` empties it, otherwise the new one.
+/// A stored password is reused only while the connection still points at the same
+/// server and user it was saved for; otherwise an empty box means an empty password,
+/// so a changed host can never receive the old secret.
+fn merge_password(stored: &store::Connection, new: &store::Connection, clear: bool) -> String {
+    if clear {
+        String::new()
+    } else if !new.password.is_empty() {
+        new.password.clone()
+    } else if same_target(stored, new) {
+        stored.password.clone()
+    } else {
+        String::new()
+    }
+}
+
+fn same_target(a: &store::Connection, b: &store::Connection) -> bool {
+    a.driver == b.driver && a.host.trim() == b.host.trim() && a.port == b.port && a.user == b.user
 }
 
 fn clean(mut c: store::Connection) -> store::Connection {
@@ -177,8 +216,8 @@ fn clean(mut c: store::Connection) -> store::Connection {
     c
 }
 
-async fn create_connection(State(s): State<Shared>, Json(c): Json<store::Connection>) -> ApiResult {
-    let mut c = clean(c);
+async fn create_connection(State(s): State<Shared>, Json(b): Json<ConnectionBody>) -> ApiResult {
+    let mut c = clean(b.conn);
     c.id = uuid::Uuid::new_v4().to_string();
     let mut saved = s.store.load();
     if !c.group.is_empty() && !saved.groups.contains(&c.group) {
@@ -186,11 +225,11 @@ async fn create_connection(State(s): State<Shared>, Json(c): Json<store::Connect
     }
     saved.connections.push(c.clone());
     s.store.save(&saved)?;
-    Ok(Json(serde_json::to_value(c)?))
+    Ok(Json(public_connection(&c)))
 }
 
-async fn update_connection(State(s): State<Shared>, Path(id): Path<String>, Json(c): Json<store::Connection>) -> ApiResult {
-    let mut c = clean(c);
+async fn update_connection(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<ConnectionBody>) -> ApiResult {
+    let mut c = clean(b.conn);
     c.id = id.clone();
     let mut saved = s.store.load();
     let slot = saved
@@ -198,6 +237,7 @@ async fn update_connection(State(s): State<Shared>, Path(id): Path<String>, Json
         .iter_mut()
         .find(|x| x.id == id)
         .ok_or_else(|| err("The connection is missing"))?;
+    c.password = merge_password(slot, &c, b.clear_password);
     *slot = c.clone();
     if !c.group.is_empty() && !saved.groups.contains(&c.group) {
         saved.groups.push(c.group.clone());
@@ -208,7 +248,7 @@ async fn update_connection(State(s): State<Shared>, Path(id): Path<String>, Json
         close_pool(p).await;
     }
     close_ro(&s, &id).await;
-    Ok(Json(serde_json::to_value(c)?))
+    Ok(Json(public_connection(&c)))
 }
 
 async fn delete_connection(State(s): State<Shared>, Path(id): Path<String>) -> ApiResult {
@@ -256,7 +296,13 @@ async fn group_action(State(s): State<Shared>, Json(b): Json<GroupBody>) -> ApiR
     Ok(Json(json!({ "groups": saved.groups })))
 }
 
-async fn test_connection(Json(c): Json<store::Connection>) -> ApiResult {
+async fn test_connection(State(s): State<Shared>, Json(b): Json<ConnectionBody>) -> ApiResult {
+    let mut c = b.conn;
+    if c.password.is_empty() && !c.id.is_empty() {
+        if let Some(stored) = s.store.load().connections.into_iter().find(|x| x.id == c.id) {
+            c.password = merge_password(&stored, &c, false);
+        }
+    }
     let start = Instant::now();
     let pool = db::connect(&c).await?;
     let probe = db::query_rows(&pool, "SELECT 1").await;
@@ -315,9 +361,7 @@ async fn open_session(State(s): State<Shared>, Path(id): Path<String>) -> ApiRes
     let c = find_conn(&s, &id)?;
     let p = pool_for(&s, &id).await?;
     let tables = db::list_tables(&p).await?;
-    let mut conn = serde_json::to_value(&c)?;
-    conn["password"] = json!("");
-    Ok(Json(json!({ "connection": conn, "tables": tables })))
+    Ok(Json(json!({ "connection": public_connection(&c), "tables": tables })))
 }
 
 async fn close_session(State(s): State<Shared>, Path(id): Path<String>) -> ApiResult {
@@ -420,13 +464,17 @@ struct CommitBody {
 
 async fn commit(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<CommitBody>) -> ApiResult {
     let p = pool_for(&s, &id).await?;
-    let stmts = db::changes_to_sql(p.dialect(), &b.schema, &b.table, &b.changes)?;
+    let (stmts, expect_one) = db::changes_to_sql_checked(p.dialect(), &b.schema, &b.table, &b.changes)?;
+    if b.changes.iter().any(|c| !matches!(c, db::Change::Insert { .. })) {
+        let pk: Vec<String> = db::table_columns(&p, &b.schema, &b.table).await?.into_iter().filter(|c| c.primary_key).map(|c| c.name).collect();
+        db::check_keys(&pk, &b.changes)?;
+    }
     if b.preview {
         return Ok(Json(json!({ "sql": stmts })));
     }
     let c = find_conn(&s, &id)?;
     guard(&c, true, b.confirmed, &stmts)?;
-    let affected = db::run_in_transaction(&p, &stmts).await?;
+    let affected = db::run_in_transaction_checked(&p, &stmts, &expect_one).await?;
     let _ = s.store.push_history(store::HistoryEntry {
         connection_id: id.clone(),
         connection_name: c.name,
@@ -820,6 +868,54 @@ mod tests {
     use tower::ServiceExt;
 
     const PORT: u16 = 4651;
+
+    #[test]
+    fn public_connection_hides_password() {
+        let with = store::Connection { driver: "postgres".into(), password: "secret".into(), ..Default::default() };
+        let v = public_connection(&with);
+        assert!(v.get("password").is_none());
+        assert_eq!(v["has_password"], json!(true));
+        assert!(!v.to_string().contains("secret"));
+        let without = store::Connection { driver: "postgres".into(), ..Default::default() };
+        let v = public_connection(&without);
+        assert!(v.get("password").is_none());
+        assert_eq!(v["has_password"], json!(false));
+    }
+
+    #[test]
+    fn merge_password_rules() {
+        let mk = |host: &str, user: &str, pw: &str| store::Connection {
+            driver: "postgres".into(),
+            host: host.into(),
+            port: Some(5432),
+            user: user.into(),
+            password: pw.into(),
+            ..Default::default()
+        };
+        let stored = mk("db.local", "app", "old");
+        assert_eq!(merge_password(&stored, &mk("db.local", "app", ""), false), "old");
+        assert_eq!(merge_password(&stored, &mk("db.local", "app", "new"), false), "new");
+        assert_eq!(merge_password(&stored, &mk("db.local", "app", ""), true), "");
+        assert_eq!(merge_password(&stored, &mk("db.local", "app", "new"), true), "");
+        // Pointing the connection somewhere else must not carry the old secret along.
+        assert_eq!(merge_password(&stored, &mk("evil.example", "app", ""), false), "");
+        assert_eq!(merge_password(&stored, &mk("db.local", "root", ""), false), "");
+        let mut other_port = mk("db.local", "app", "");
+        other_port.port = Some(5999);
+        assert_eq!(merge_password(&stored, &other_port, false), "");
+        let mut other_driver = mk("db.local", "app", "");
+        other_driver.driver = "mysql".into();
+        assert_eq!(merge_password(&stored, &other_driver, false), "");
+    }
+
+    #[test]
+    fn connection_body_reads_clear_flag() {
+        let b: ConnectionBody = serde_json::from_str(r#"{"driver":"sqlite","file":"x","clear_password":true,"has_password":true}"#).unwrap();
+        assert!(b.clear_password);
+        assert_eq!(b.conn.file, "x");
+        let b: ConnectionBody = serde_json::from_str(r#"{"driver":"sqlite"}"#).unwrap();
+        assert!(!b.clear_password);
+    }
 
     fn app() -> Router {
         Router::new()

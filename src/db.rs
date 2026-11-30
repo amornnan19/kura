@@ -335,6 +335,33 @@ pub async fn run_in_transaction(pool: &Pool, statements: &[String]) -> anyhow::R
     Ok(affected)
 }
 
+/// Like `run_in_transaction`, but every statement flagged in `expect_one` must affect exactly
+/// one row; otherwise the transaction is dropped (rolled back) and nothing is kept.
+/// (sqlx connects to MySQL with CLIENT_FOUND_ROWS, so an UPDATE that sets identical values
+/// still counts the matched row.)
+pub async fn run_in_transaction_checked(pool: &Pool, statements: &[String], expect_one: &[bool]) -> anyhow::Result<u64> {
+    let mut affected = 0u64;
+    macro_rules! tx {
+        ($p:expr) => {{
+            let mut tx = $p.begin().await?;
+            for (i, s) in statements.iter().enumerate() {
+                let r = sqlx::query(s).persistent(false).execute(&mut *tx).await?;
+                if expect_one.get(i).copied().unwrap_or(false) && r.rows_affected() != 1 {
+                    anyhow::bail!(ROW_CHANGED);
+                }
+                affected += r.rows_affected();
+            }
+            tx.commit().await?;
+        }};
+    }
+    match pool {
+        Pool::Sqlite(p) => tx!(p),
+        Pool::Pg(p) => tx!(p),
+        Pool::My(p) => tx!(p),
+    }
+    Ok(affected)
+}
+
 // ---------------------------------------------------------------- SQL text helpers
 
 pub fn quote_ident(d: Dialect, name: &str) -> String {
@@ -362,6 +389,35 @@ pub fn value_literal(d: Dialect, v: &Value) -> String {
         Value::String(s) => quote_literal(d, s),
         other => quote_literal(d, &other.to_string()),
     }
+}
+
+/// Whether a declared column type holds raw bytes (copied as hex, never as display text).
+pub fn is_binary_type(data_type: &str) -> bool {
+    let t = data_type.to_ascii_lowercase();
+    t.contains("blob") || t == "bytea" || t.contains("binary")
+}
+
+/// SELECT expression that makes the database itself hex-encode a binary column, aliased
+/// back to the column name. NULL stays NULL (SQLite's `hex(NULL)` would give '').
+pub fn hex_select_expr(d: Dialect, col: &str) -> String {
+    let q = quote_ident(d, col);
+    match d {
+        Dialect::Sqlite => format!("CASE WHEN {q} IS NULL THEN NULL ELSE hex({q}) END AS {q}"),
+        Dialect::My => format!("HEX({q}) AS {q}"),
+        Dialect::Pg => format!("encode({q}, 'hex') AS {q}"),
+    }
+}
+
+/// A binary literal for hex text produced by the database. Anything that is not an
+/// even-length run of hex digits is refused rather than interpolated.
+pub fn blob_literal(d: Dialect, hex: &str) -> anyhow::Result<String> {
+    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("A binary value was not valid hex, so the copy was stopped");
+    }
+    Ok(match d {
+        Dialect::Pg => format!("decode('{hex}','hex')"),
+        _ => format!("X'{hex}'"),
+    })
 }
 
 pub fn table_ref(d: Dialect, schema: &str, table: &str) -> String {
@@ -608,10 +664,33 @@ fn where_key(d: Dialect, key: &serde_json::Map<String, Value>) -> anyhow::Result
         .join(" AND "))
 }
 
-pub fn changes_to_sql(d: Dialect, schema: &str, table: &str, changes: &[Change]) -> anyhow::Result<Vec<String>> {
+/// The message for a change that did not hit exactly one row.
+const ROW_CHANGED: &str = "The row changed or was deleted by someone else — reload the table";
+
+/// Every update/delete must be keyed by exactly the table's primary-key columns.
+pub fn check_keys(pk: &[String], changes: &[Change]) -> anyhow::Result<()> {
+    for c in changes {
+        let key = match c {
+            Change::Update { key, .. } | Change::Delete { key } => key,
+            Change::Insert { .. } => continue,
+        };
+        if pk.is_empty() {
+            anyhow::bail!("This table has no primary key, so a row can't be picked out safely. Change it with a SQL query instead.");
+        }
+        if key.len() != pk.len() || !pk.iter().all(|k| key.contains_key(k)) {
+            anyhow::bail!("The change must identify the row by the table's primary key ({})", pk.join(", "));
+        }
+    }
+    Ok(())
+}
+
+/// SQL for the changes, plus one flag per statement: true when it must affect exactly one row.
+pub fn changes_to_sql_checked(d: Dialect, schema: &str, table: &str, changes: &[Change]) -> anyhow::Result<(Vec<String>, Vec<bool>)> {
     let t = table_ref(d, schema, table);
     let mut out = Vec::new();
+    let mut expect_one = Vec::new();
     for c in changes {
+        let before = out.len();
         match c {
             Change::Update { key, set } => {
                 if set.is_empty() {
@@ -640,8 +719,10 @@ pub fn changes_to_sql(d: Dialect, schema: &str, table: &str, changes: &[Change])
                 out.push(format!("DELETE FROM {t} WHERE {}", where_key(d, key)?));
             }
         }
+        let one = matches!(c, Change::Update { .. } | Change::Delete { .. });
+        expect_one.extend(std::iter::repeat_n(one, out.len() - before));
     }
-    Ok(out)
+    Ok((out, expect_one))
 }
 
 pub fn elapsed_ms(start: Instant) -> u64 {
@@ -674,6 +755,7 @@ pub async fn table_export(
 mod tests {
     use super::*;
     use crate::ops;
+    use serde_json::json;
 
     fn temp_db() -> (std::path::PathBuf, Connection) {
         let dir = std::env::temp_dir().join(format!("kura-test-{}", uuid::Uuid::new_v4()));
@@ -688,6 +770,100 @@ mod tests {
         let p = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
         sqlx::raw_sql("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);").execute(&p).await.unwrap();
         Pool::Sqlite(p)
+    }
+
+    #[test]
+    fn binary_types_are_detected() {
+        for t in ["BLOB", "blob", "TINYBLOB", "longblob", "bytea", "BYTEA", "binary(16)", "VARBINARY(32)"] {
+            assert!(is_binary_type(t), "{t}");
+        }
+        for t in ["TEXT", "integer", "varchar(10)", "", "bit"] {
+            assert!(!is_binary_type(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn blob_literal_checks_hex() {
+        assert_eq!(blob_literal(Dialect::Sqlite, "00ff10").unwrap(), "X'00ff10'");
+        assert_eq!(blob_literal(Dialect::My, "").unwrap(), "X''");
+        assert_eq!(blob_literal(Dialect::Pg, "00FF").unwrap(), "decode('00FF','hex')");
+        assert_eq!(blob_literal(Dialect::Pg, "").unwrap(), "decode('','hex')");
+        for bad in ["abc", "0g", "00'; DROP TABLE t; --", "0x00", " 00"] {
+            for d in [Dialect::Sqlite, Dialect::My, Dialect::Pg] {
+                assert!(blob_literal(d, bad).is_err(), "{bad:?}");
+            }
+        }
+    }
+
+    fn upd(key: serde_json::Value, set: serde_json::Value) -> Change {
+        Change::Update { key: key.as_object().unwrap().clone(), set: set.as_object().unwrap().clone() }
+    }
+
+    fn del(key: serde_json::Value) -> Change {
+        Change::Delete { key: key.as_object().unwrap().clone() }
+    }
+
+    #[test]
+    fn check_keys_demands_the_exact_primary_key() {
+        let pk = vec!["id".to_string()];
+        let pk2 = vec!["a".to_string(), "b".to_string()];
+        assert!(check_keys(&pk, &[upd(json!({"id": 1}), json!({"city": "x"}))]).is_ok());
+        assert!(check_keys(&pk, &[del(json!({"id": 1}))]).is_ok());
+        assert!(check_keys(&pk2, &[del(json!({"b": 1, "a": 2}))]).is_ok());
+        assert!(check_keys(&pk, &[Change::Insert { values: serde_json::Map::new() }]).is_ok());
+        // subset, superset, a non-key column, an empty key, and no primary key at all
+        assert!(check_keys(&pk2, &[del(json!({"a": 1}))]).is_err());
+        assert!(check_keys(&pk, &[del(json!({"id": 1, "city": "x"}))]).is_err());
+        assert!(check_keys(&pk, &[upd(json!({"city": "Osaka"}), json!({"x": 1}))]).is_err());
+        assert!(check_keys(&pk, &[del(json!({}))]).is_err());
+        assert!(check_keys(&[], &[del(json!({"id": 1}))]).is_err());
+        assert!(check_keys(&pk, &[del(json!({"id": 1})), del(json!({"city": "x"}))]).is_err());
+    }
+
+    #[test]
+    fn checked_sql_flags_line_up_with_statements() {
+        let changes = vec![
+            upd(json!({"id": 1}), json!({})),
+            upd(json!({"id": 2}), json!({"c": 1})),
+            Change::Insert { values: serde_json::Map::new() },
+            del(json!({"id": 3})),
+        ];
+        let (sql, one) = changes_to_sql_checked(Dialect::Sqlite, "", "t", &changes).unwrap();
+        assert_eq!(sql.len(), 3);
+        assert_eq!(one, vec![true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn checked_transaction_needs_exactly_one_row() {
+        let (dir, c) = temp_db();
+        let opts = SqliteConnectOptions::new().filename(&c.file).create_if_missing(true);
+        let p = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, city TEXT); INSERT INTO t VALUES (1,'Osaka'),(2,'Osaka'),(3,'Osaka'),(4,'Kyoto');")
+            .execute(&p)
+            .await
+            .unwrap();
+        let pool = Pool::Sqlite(p);
+        let snapshot = || async { query_rows(&pool, "SELECT id, city FROM t ORDER BY id").await.unwrap().rows };
+        let before = snapshot().await;
+        let run = |sql: &str, one: bool| {
+            let stmts = vec!["UPDATE t SET city = 'Z' WHERE id = 4".to_string(), sql.to_string()];
+            let pool = &pool;
+            async move { run_in_transaction_checked(pool, &stmts, &[false, one]).await }
+        };
+        // matches 0 rows, matches 3 rows: refused, and the earlier statement is rolled back too
+        assert!(run("UPDATE t SET city = 'X' WHERE id = 99", true).await.is_err());
+        assert_eq!(snapshot().await, before);
+        assert!(run("UPDATE t SET city = 'X' WHERE city = 'Osaka'", true).await.is_err());
+        assert_eq!(snapshot().await, before);
+        assert!(run("DELETE FROM t WHERE city = 'Osaka'", true).await.is_err());
+        assert_eq!(snapshot().await, before);
+        // the same statement is fine when not flagged, and a one-row delete works
+        assert_eq!(run("DELETE FROM t WHERE city = 'Osaka'", false).await.unwrap(), 4);
+        assert_eq!(count(&pool).await, "1");
+        let n = run_in_transaction_checked(&pool, &["DELETE FROM t WHERE id = 4".to_string()], &[true]).await.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(count(&pool).await, "0");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     async fn count(pool: &Pool) -> String {

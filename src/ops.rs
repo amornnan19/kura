@@ -288,24 +288,29 @@ pub struct ImportBody {
 /// Rows per INSERT statement in imports, backups and syncs.
 pub const INSERT_BATCH: usize = 100;
 
-pub fn insert_statements(d: Dialect, target: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Vec<String> {
+/// INSERT statements for `rows`. `binary[i]` marks column `i` as holding hex text that is
+/// written as a binary literal (a short or empty slice means "not binary").
+pub fn insert_statements(d: Dialect, target: &str, columns: &[String], rows: &[Vec<Option<String>>], binary: &[bool]) -> anyhow::Result<Vec<String>> {
     let cols = columns.iter().map(|c| quote_ident(d, c)).collect::<Vec<_>>().join(", ");
     rows.chunks(INSERT_BATCH)
         .map(|chunk| {
             let vals = chunk
                 .iter()
                 .map(|r| {
-                    format!(
-                        "({})",
-                        r.iter()
-                            .map(|v| v.as_deref().map(|s| quote_literal(d, s)).unwrap_or_else(|| "NULL".into()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                    let cells = r
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v.as_deref() {
+                            None => Ok("NULL".to_string()),
+                            Some(s) if binary.get(i).copied().unwrap_or(false) => db::blob_literal(d, s),
+                            Some(s) => Ok(quote_literal(d, s)),
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    Ok(format!("({})", cells.join(", ")))
                 })
-                .collect::<Vec<_>>()
+                .collect::<anyhow::Result<Vec<_>>>()?
                 .join(", ");
-            format!("INSERT INTO {target} ({cols}) VALUES {vals}")
+            Ok(format!("INSERT INTO {target} ({cols}) VALUES {vals}"))
         })
         .collect()
 }
@@ -334,7 +339,7 @@ pub fn import_sql(d: Dialect, b: &ImportBody) -> anyhow::Result<Vec<String>> {
             r
         })
         .collect();
-    out.extend(insert_statements(d, &target, &b.columns, &rows));
+    out.extend(insert_statements(d, &target, &b.columns, &rows, &[])?);
     Ok(out)
 }
 
@@ -360,13 +365,15 @@ fn map_type(from: Dialect, to: Dialect, c: &ColumnInfo, serial: bool) -> String 
             _ => base.to_string(),
         }
     };
-    if from == to {
+    // A serial column is never copied as its plain integer type, or it loses its counter.
+    if from == to && !serial {
         return c.data_type.clone();
     }
     let big = t.contains("bigint") || t.contains("int8") || t == "bigserial";
+    let small = t.contains("smallint") || t.contains("int2") || t == "smallserial";
     if serial {
         return match to {
-            Dialect::Pg => if big { "BIGSERIAL".into() } else { "SERIAL".into() },
+            Dialect::Pg => if big { "BIGSERIAL".into() } else if small { "SMALLSERIAL".into() } else { "SERIAL".into() },
             Dialect::My => if big { "BIGINT AUTO_INCREMENT".into() } else { "INT AUTO_INCREMENT".into() },
             Dialect::Sqlite => "INTEGER".into(),
         };
@@ -529,9 +536,22 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
             }
         }
         if opt.data {
-            let r = db::query_all(pool, &format!("SELECT * FROM {}", table_ref(from, &t.schema, &t.name))).await?;
+            // Binary columns are hex-encoded by the database so no byte is lost on the way.
+            let select_list = if cols.is_empty() {
+                "*".to_string()
+            } else {
+                cols.iter()
+                    .map(|c| if db::is_binary_type(&c.data_type) { db::hex_select_expr(from, &c.name) } else { quote_ident(from, &c.name) })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let r = db::query_all(pool, &format!("SELECT {select_list} FROM {}", table_ref(from, &t.schema, &t.name))).await?;
             if !r.rows.is_empty() {
                 let colnames: Vec<String> = if r.columns.is_empty() { cols.iter().map(|c| c.name.clone()).collect() } else { r.columns.clone() };
+                let binary: Vec<bool> = colnames
+                    .iter()
+                    .map(|n| cols.iter().find(|c| &c.name == n).is_some_and(|c| db::is_binary_type(&c.data_type)))
+                    .collect();
                 let rows: Vec<Vec<Option<String>>> = r
                     .rows
                     .into_iter()
@@ -539,13 +559,14 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
                         row.into_iter()
                             .enumerate()
                             .map(|(i, v)| match cols.iter().find(|c| Some(&c.name) == colnames.get(i)) {
+                                Some(_) if binary[i] => v,
                                 Some(c) => convert_value(from, to, c, v),
                                 None => v,
                             })
                             .collect()
                     })
                     .collect();
-                out.extend(insert_statements(to, &target, &colnames, &rows));
+                out.extend(insert_statements(to, &target, &colnames, &rows, &binary)?);
             }
             if to == Dialect::Pg {
                 // Move serial counters past the copied rows.
@@ -683,5 +704,83 @@ mod tests {
         ] {
             assert!(!is_write(sql), "should be a read: {sql:?}");
         }
+    }
+
+    async fn sqlite_file(dir: &std::path::Path, name: &str) -> (db::Pool, crate::store::Connection) {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        let file = dir.join(name).to_string_lossy().into_owned();
+        let opts = SqliteConnectOptions::new().filename(&file).create_if_missing(true);
+        let p = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        let c = crate::store::Connection { driver: "sqlite".into(), file, ..Default::default() };
+        (db::Pool::Sqlite(p), c)
+    }
+
+    async fn blob_hex(pool: &db::Pool) -> Vec<(String, Option<String>)> {
+        let r = db::query_rows(pool, "SELECT id, CASE WHEN d IS NULL THEN NULL ELSE hex(d) END FROM b ORDER BY id").await.unwrap();
+        r.rows.into_iter().map(|row| (row[0].clone().unwrap(), row[1].clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn blob_round_trip_is_byte_exact() {
+        let dir = std::env::temp_dir().join(format!("kura-blob-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, _) = sqlite_file(&dir, "a.db").await;
+        let (b, _) = sqlite_file(&dir, "b.db").await;
+        let big = "AB".repeat(10_000);
+        let seed = format!(
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, d BLOB, note TEXT); \
+             INSERT INTO b VALUES (1, X'00ff10', 'bin'), (2, X'48656c6c6f', 'hello'), (3, X'', 'empty'), \
+             (4, NULL, 'null'), (5, X'{big}', 'big'), (6, NULL, 'it''s')"
+        );
+        let db::Pool::Sqlite(ap) = &a else { unreachable!() };
+        sqlx::raw_sql(&seed).execute(ap).await.unwrap();
+
+        let tables = db::list_tables(&a).await.unwrap();
+        let opt = DumpOptions { structure: true, data: true, drop: false };
+        let stmts = dump(&a, &tables, Dialect::Sqlite, &opt).await.unwrap();
+        db::run_in_transaction(&b, &stmts).await.unwrap();
+
+        let (left, right) = (blob_hex(&a).await, blob_hex(&b).await);
+        assert_eq!(left.len(), 6);
+        assert_eq!(left, right);
+        assert_eq!(right[2].1.as_deref(), Some(""));
+        assert_eq!(right[3].1, None);
+        assert_eq!(right[4].1.as_deref().map(str::len), Some(20_000));
+        assert_eq!(right[0].1.as_deref(), Some("00FF10"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn insert_statements_write_binary_columns_as_literals() {
+        let cols = vec!["id".to_string(), "d".to_string()];
+        let rows = vec![vec![Some("1".to_string()), Some("00ff".to_string())], vec![Some("2".to_string()), None]];
+        let sql = insert_statements(Dialect::Pg, "\"b\"", &cols, &rows, &[false, true]).unwrap();
+        assert_eq!(sql, vec!["INSERT INTO \"b\" (\"id\", \"d\") VALUES ('1', decode('00ff','hex')), ('2', NULL)".to_string()]);
+        let bad = vec![vec![Some("1".to_string()), Some("zz".to_string())]];
+        assert!(insert_statements(Dialect::Sqlite, "b", &cols, &bad, &[false, true]).is_err());
+    }
+
+    fn pg_col(name: &str, ty: &str, default: Option<&str>, nullable: bool) -> ColumnInfo {
+        ColumnInfo { name: name.into(), data_type: ty.into(), nullable, default: default.map(String::from), primary_key: false }
+    }
+
+    #[test]
+    fn pg_to_pg_keeps_serial_columns() {
+        let seq = Some("nextval('t_id_seq'::regclass)");
+        for (ty, want) in [("integer", "SERIAL"), ("bigint", "BIGSERIAL"), ("smallint", "SMALLSERIAL")] {
+            let sql = generic_create(Dialect::Pg, Dialect::Pg, "t", &[pg_col("id", ty, seq, false)]);
+            assert!(sql.contains(&format!("\"id\" {want}")), "{sql}");
+            assert!(!sql.contains(ty), "{sql}");
+            assert!(!sql.contains("NOT NULL"), "{sql}");
+            assert!(!sql.contains("DEFAULT"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn pg_to_pg_keeps_plain_columns() {
+        let sql = generic_create(Dialect::Pg, Dialect::Pg, "t", &[pg_col("n", "integer", Some("5"), false), pg_col("s", "character varying(20)", None, true)]);
+        assert!(sql.contains("\"n\" integer NOT NULL DEFAULT 5"), "{sql}");
+        assert!(sql.contains("\"s\" character varying(20)"), "{sql}");
+        assert!(!sql.contains("SERIAL"), "{sql}");
     }
 }

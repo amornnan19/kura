@@ -285,7 +285,7 @@ async function deleteConnection(c) {
   try { await api('DELETE', '/connections/' + encodeURIComponent(c.id)); await loadConnections(); renderWelcome(); } catch (e) { toast(e.message, true); }
 }
 function exportConnections() {
-  const out = S.conns.map(({ connected, id, password, ...rest }) => rest); // passwords never leave this computer
+  const out = S.conns.map(({ connected, id, password, has_password, ...rest }) => rest); // passwords never leave this computer
   const blob = new Blob([JSON.stringify({ kura: 1, groups: S.groups, connections: out }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -337,7 +337,7 @@ function connectionForm(c, editing) {
       <label>File</label><input id="f-file" value="${h(c.file)}" placeholder="/path/to/database.sqlite">` : `
       <label>Host / Port</label><div class="row2"><input id="f-host" style="flex:1" value="${h(c.host)}" placeholder="127.0.0.1"><input id="f-port" style="width:90px" value="${h(c.port ?? '')}" placeholder="${defPort}"></div>
       <label>User</label><input id="f-user" value="${h(c.user)}">
-      <label>Password</label><input id="f-pass" type="password" value="${h(c.password)}">
+      <label>Password</label><input id="f-pass" type="password" value="" ${c.has_password ? 'placeholder="unchanged (re-enter if host or user changes)"' : ''}>
       <label>Database</label><input id="f-db" value="${h(c.database)}" placeholder="${c.driver === 'postgres' ? 'postgres' : 'optional'}">
       <label>SSL</label><label style="text-align:left;color:var(--text)"><input type="checkbox" id="f-ssl" ${c.ssl ? 'checked' : ''}> Require SSL</label>`}
     </div>
