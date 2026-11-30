@@ -35,6 +35,16 @@ pub enum Action {
     RunSql { gen: u64, conn: String, tab: u64, seq: u64, sql: String, confirmed: bool },
 }
 
+impl Action {
+    /// The workspace generation the action was started for, when it belongs to one.
+    pub fn gen(&self) -> Option<u64> {
+        match self {
+            Action::SetSafeMode { gen, .. } | Action::RefreshConn { gen, .. } | Action::LoadPage { gen, .. } | Action::Commit { gen, .. } | Action::RunSql { gen, .. } => Some(*gen),
+            _ => None,
+        }
+    }
+}
+
 /// What a finished `Action` brings back.
 #[derive(Debug)]
 pub enum Msg {
@@ -44,7 +54,8 @@ pub enum Msg {
     Tested(Result<Tested, CoreError>),
     Deleted(Result<(), CoreError>),
     Closed,
-    Failed(String),
+    /// A task panicked. `gen` is that of the workspace its action belonged to, if any.
+    Failed { gen: Option<u64>, message: String },
     Safe { gen: u64, res: Result<SafeSet, CoreError> },
     ConnInfo { gen: u64, epoch: u64, res: Result<Option<ConnItem>, CoreError> },
     Page { gen: u64, tab: u64, seq: u64, res: Result<Page, CoreError> },
@@ -204,6 +215,9 @@ pub enum DlgBtn {
 /// Side effects a screen asks for while handling one input.
 #[derive(Default)]
 pub struct Fx {
+    /// The dialog answers what the user is waiting for (e.g. their Connect), so it may open
+    /// even on the connections screen.
+    pub awaited: bool,
     pub actions: Vec<Action>,
     pub status: Option<(String, bool)>,
     pub dialog: Option<Dialog>,
@@ -823,10 +837,6 @@ impl App {
         let mut fx = Fx::default();
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
-                if self.dialog.is_none() && !self.help && self.form.is_none() && self.ws.as_ref().is_some_and(|w| w.swallows(&k)) {
-                    // Keep the Busy message on screen; the key was meant for the cell that did not open.
-                    return Vec::new();
-                }
                 self.status = None;
                 self.on_key(k, &mut fx);
             }
@@ -889,16 +899,24 @@ impl App {
     /// Fold the effects of one input (`asynchronous` false) or of one answer from a task (true).
     /// An answer never replaces a dialog the user is looking at: its question is dropped, and
     /// the edits and the text stay where they were so the action can simply be repeated.
-    fn finish(&mut self, fx: Fx, asynchronous: bool) -> Vec<Action> {
-        if let Some(s) = fx.status {
+    fn finish(&mut self, mut fx: Fx, asynchronous: bool) -> Vec<Action> {
+        if let Some(s) = fx.status.take() {
             self.status = Some(s);
+        }
+        // On the connections screen a dialog that nobody asked for would take the next key (a
+        // `q` meant to quit closes it instead), so an answer goes to the status line there.
+        if asynchronous && self.screen == Screen::Connections && !fx.awaited {
+            if let Some(Dialog::Message { title, lines }) = fx.dialog.take() {
+                self.status = Some((format!("{title}: {}", lines.join(" ")), true));
+            }
         }
         match fx.dialog {
             Some(d) if self.dialog.is_some() && (asynchronous || matches!(self.dialog, Some(Dialog::Value(_)))) => {
                 let text = match d {
                     Dialog::Review { .. } => "Changes not sent — answer the open question, then press Ctrl+S (or run) again".to_string(),
                     Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => lines.join(" "),
-                    Dialog::Safe { .. } | Dialog::Value(_) => String::new(),
+                    Dialog::Value(_) => "Editor not opened — another question is open; the text typed for it was dropped".to_string(),
+                    Dialog::Safe { .. } => String::new(),
                 };
                 self.status = Some((text, true));
             }
@@ -1467,7 +1485,10 @@ impl App {
                         self.ws = Some(Workspace::new(o));
                         self.screen = Screen::Workspace;
                     }
-                    Err(e) => fx.dialog = Some(Dialog::Message { title: "Could not connect".into(), lines: vec![e.message] }),
+                    Err(e) => {
+                        fx.awaited = true;
+                        fx.dialog = Some(Dialog::Message { title: "Could not connect".into(), lines: vec![e.message] });
+                    }
                 }
             }
             Msg::Saved(res) => match res {
@@ -1499,7 +1520,13 @@ impl App {
                 Err(e) => fx.warn(e.message),
             },
             Msg::Closed => fx.actions.push(Action::LoadConnections),
-            Msg::Failed(m) => fx.dialog = Some(Dialog::Message { title: "Error".into(), lines: vec![m] }),
+            // The answer of a workspace that is gone says nothing the user can act on.
+            Msg::Failed { gen, message } => {
+                self.busy = None;
+                if gen.is_none_or(|g| self.ws.as_ref().is_some_and(|w| w.gen == g)) {
+                    fx.dialog = Some(Dialog::Message { title: "Error".into(), lines: vec![message] });
+                }
+            }
             Msg::Safe { gen, res } => match res {
                 Ok(s) => {
                     if let Some(ws) = self.ws.as_mut().filter(|w| w.gen == gen) {
@@ -1507,7 +1534,11 @@ impl App {
                         fx.note(format!("Safe Mode: {}", ws.safe_label().trim_start_matches("Safe: ")));
                     }
                 }
-                Err(e) => fx.warn(e.message),
+                Err(e) => {
+                    if self.ws.as_ref().is_some_and(|w| w.gen == gen) {
+                        fx.warn(e.message);
+                    }
+                }
             },
             Msg::ConnInfo { gen, epoch, res } => {
                 // A failure or a vanished connection changes nothing: the next call says so.
@@ -1518,7 +1549,7 @@ impl App {
             }
             Msg::Page { gen, tab, seq, res } => {
                 if let Some(ws) = self.live(gen) {
-                    ws.on_page(tab, seq, res);
+                    ws.on_page(tab, seq, res, &mut fx);
                 }
             }
             Msg::Committed { gen, tab, seq, res } => {

@@ -149,10 +149,13 @@ pub async fn run(core: Core) -> anyhow::Result<()> {
 }
 
 fn spawn_action(core: Arc<Core>, action: Action, tx: mpsc::UnboundedSender<Msg>) {
+    let gen = action.gen();
+    // Nobody is waiting for a disconnect: if it panics there is nothing to report.
+    let closing = matches!(action, Action::Disconnect(_));
     tokio::spawn(async move {
         // A panic inside a task must not take the UI down; report it as an error instead.
         let task = tokio::spawn(async move { exec(&core, action).await });
-        let msg = task.await.unwrap_or_else(|_| Msg::Failed("Internal error while running that action".into()));
+        let msg = task.await.unwrap_or_else(|_| if closing { Msg::Closed } else { Msg::Failed { gen, message: "Internal error while running that action".into() } });
         let _ = tx.send(msg);
     });
 }

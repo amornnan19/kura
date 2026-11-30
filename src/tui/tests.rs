@@ -879,9 +879,66 @@ fn connect_failure_and_task_failure_are_shown() {
     assert!(app.busy.is_none());
     assert!(screen(&app).contains("unable to open database file"));
     assert_eq!(app.screen, Screen::Connections);
+    // the user is waiting for this answer, so it is a dialog they close themselves
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, .. }) if title == "Could not connect"), "{:?}", app.dialog);
     app.handle(key(KeyCode::Enter));
-    app.on_msg(Msg::Failed("Internal error".into()));
+    assert!(app.dialog.is_none());
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(Msg::Failed { gen: None, message: "Internal error".into() });
     assert!(screen(&app).contains("Internal error"));
+    assert!(app.busy.is_none() && app.dialog.is_none());
+    // in a workspace a task failure is still a dialog
+    let mut app = workspace(100, 30, 0);
+    app.on_msg(Msg::Failed { gen: Some(ws(&app).gen), message: "Internal error".into() });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { lines, .. }) if lines[0] == "Internal error"), "{:?}", app.dialog);
+}
+
+#[test]
+fn answers_on_the_connections_screen_never_open_a_dialog() {
+    let mut app = new_app(100, 30);
+    app.on_msg(Msg::Connections(Err(err("database is locked"))));
+    assert!(app.dialog.is_none());
+    assert!(app.status.as_ref().is_some_and(|(m, e)| m.contains("database is locked") && *e), "{:?}", app.status);
+    // a failed Connect is the answer the user is waiting for, so it still opens its dialog
+    app.on_msg(Msg::Opened(Err(err("refused"))));
+    assert!(matches!(&app.dialog, Some(Dialog::Message { lines, .. }) if lines[0] == "refused"), "{:?}", app.dialog);
+    app.handle(key(KeyCode::Enter));
+    assert!(app.dialog.is_none());
+    app.on_msg(Msg::Failed { gen: None, message: "boom".into() });
+    assert!(app.dialog.is_none());
+    assert!(matches!(app.handle(ch('q')).as_slice(), [Action::Quit]));
+}
+
+#[test]
+fn answers_of_a_closed_workspace_are_dropped_after_f3() {
+    let mut app = workspace(100, 30, 0);
+    let (gen, tab) = (ws(&app).gen, tid(&app));
+    assert!(matches!(app.handle(key(KeyCode::F(3))).as_slice(), [Action::Disconnect(_)]));
+    assert_eq!(app.screen, Screen::Connections);
+    app.status = None;
+    let late = [
+        Msg::Failed { gen: Some(gen), message: "Internal error while running that action".into() },
+        Msg::Safe { gen, res: Err(err("gone")) },
+        Msg::Page { gen, tab, seq: 1, res: Err(err("gone")) },
+        Msg::Committed { gen, tab, seq: 1, res: Err(err("gone")) },
+        Msg::Query { gen, tab, seq: 1, res: Err(confirm_err(&["DELETE FROM t"])) },
+    ];
+    for m in late {
+        app.on_msg(m);
+        assert!(app.dialog.is_none(), "{:?}", app.dialog);
+        assert!(app.status.is_none(), "{:?}", app.status);
+    }
+    assert!(matches!(app.handle(ch('q')).as_slice(), [Action::Quit]));
+}
+
+#[test]
+fn q_quits_from_the_connections_screen_whatever_arrived_just_before() {
+    let mut app = workspace(100, 30, 0);
+    app.handle(key(KeyCode::F(3)));
+    app.on_msg(Msg::Closed);
+    app.on_msg(Msg::Connections(Err(err("database is locked"))));
+    app.on_msg(Msg::Failed { gen: None, message: "boom".into() });
+    assert!(matches!(app.handle(ch('q')).as_slice(), [Action::Quit]));
 }
 
 // ---------------------------------------------------------------- rendering
@@ -1236,13 +1293,19 @@ fn probe_edit_during_commit_is_lost() {
     let mut app = workspace(100, 30, 0);
     edit_cell(&mut app, 0, 1, "Aiko T");
     app.handle(ctrl('s'));
-    for k in [key(KeyCode::Enter), ch('e'), ch('+'), ch('-'), ch('u'), ch('o'), ch(']'), ch('f'), ch('r')] {
+    for k in [ch('+'), ch('-'), ch('u'), ch('o'), ch(']'), ch('f'), ch('r')] {
         let a = app.handle(k.clone());
         assert!(a.is_empty(), "{k:?} sent {a:?}");
         assert_eq!(app.status.as_ref().unwrap().0, BUSY, "{k:?}");
     }
+    // an edit is queued for the commit's answer, not opened
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.status.as_ref().unwrap().0, OPENING);
+    // from here on `e` is text for the cell, not a second request
+    assert!(app.handle(ch('e')).is_empty());
+    assert_eq!(data(&app).pending_edit.as_ref().unwrap().text, "e");
     let d = data(&app);
-    assert!(d.editor.is_none() && d.filter_edit.is_none());
+    assert!(d.editor.is_none() && d.filter_edit.is_none() && d.pending_edit.is_some());
     assert_eq!((d.added.len(), d.deleted.len(), d.pending()), (0, 0, 1));
     // a double-click on a cell and Discard are held too
     let (x, y) = cell_pos(&app, 1, 1);
@@ -1262,11 +1325,10 @@ fn probe_edit_during_reload_is_lost() {
     assert!(data(&app).loading);
     assert!(app.handle(key(KeyCode::Enter)).is_empty());
     assert!(data(&app).editor.is_none());
-    assert_eq!(app.status.as_ref().unwrap().0, BUSY);
-    // once the page is back, editing works again
+    assert_eq!(app.status.as_ref().unwrap().0, OPENING);
+    // the page that comes back opens the editor that was asked for
     app.on_msg(page_msg(&app, 2, customers_page()));
-    app.handle(key(KeyCode::Enter));
-    assert!(data(&app).editor.is_some());
+    assert!(data(&app).editor.is_some() && data(&app).pending_edit.is_none());
 }
 
 #[test]
@@ -1632,31 +1694,180 @@ fn probe_review_replaces_disconnect_dialog() {
     assert!(app.status.as_ref().unwrap().0.contains("Changes not sent"));
 }
 
+/// A table that is still loading (request 2, a reload) with the cursor on its first cell.
+fn reloading(w: u16, h: u16) -> App {
+    let mut app = workspace(w, h, 0);
+    assert!(matches!(app.handle(ch('r')).as_slice(), [Action::LoadPage { seq: 2, .. }]));
+    app
+}
+
 #[test]
-fn printable_keys_are_swallowed_after_a_busy_refusal() {
-    let mut app = workspace(100, 30, 0);
-    if let Some(Tab::Data(d)) = app.ws.as_mut().unwrap().tabs.get_mut(0) {
-        d.loading = true;
-    }
+fn text_typed_after_a_refused_enter_goes_into_the_editor() {
+    let mut app = reloading(100, 30);
     assert!(app.handle(key(KeyCode::Enter)).is_empty());
-    assert_eq!(app.status.as_ref().unwrap().0, BUSY);
-    // what the user typed into the cell that did not open does nothing and keeps the message
-    for c in "dsn+-ux".chars() {
-        assert!(app.handle(ch(c)).is_empty());
+    assert_eq!(app.status.as_ref().unwrap().0, OPENING);
+    // what the user types is kept: not run as commands, not dropped
+    let text = "SELECT count(*) FROM customers";
+    for c in text.chars() {
+        assert!(app.handle(ch(c)).is_empty(), "{c}");
     }
-    assert_eq!(app.status.as_ref().unwrap().0, BUSY);
-    assert_eq!((app.screen, app.dialog.is_none(), ws(&app).tabs.len()), (Screen::Workspace, true, 1));
-    assert_eq!(data(&app).added.len() + data(&app).deleted.len(), 0);
-    // chords and arrows still work, and after 600 ms keys are keys again
-    app.handle(ctrl('t'));
-    assert!(app.dialog.is_some());
-    app.handle(key(KeyCode::Esc));
-    std::thread::sleep(Duration::from_millis(650));
-    if let Some(Tab::Data(d)) = app.ws.as_mut().unwrap().tabs.get_mut(0) {
-        d.loading = false;
+    assert_eq!((app.screen, app.dialog.is_none(), ws(&app).tabs.len()), (Screen::Workspace, true, 1), "'n' must not open a SQL tab");
+    assert_eq!(data(&app).pending_edit.as_ref().unwrap().text, text);
+    assert_eq!(data(&app).added.len() + data(&app).deleted.len() + data(&app).pending(), 0);
+    assert!(app.status.as_ref().unwrap().0.contains("30 character(s) typed"), "{:?}", app.status);
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    // the cell is `id`, 1 character wide: the text opens in the box, after what the cell holds
+    let Some(Dialog::Value(v)) = &app.dialog else { panic!("{:?}", app.dialog) };
+    assert_eq!(v.text(), format!("1{text}"));
+    assert!(data(&app).pending_edit.is_none());
+    assert_eq!(app.status.as_ref().unwrap().0, "", "the waiting message goes once the editor is open");
+}
+
+#[test]
+fn text_that_fits_the_cell_lands_in_the_inline_editor() {
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Right));
+    app.handle(key(KeyCode::Enter));
+    for c in " Jr".chars() {
+        app.handle(ch(c));
     }
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    let ed = data(&app).editor.as_ref().expect("editor");
+    assert_eq!((ed.row, ed.col, ed.le.text()), (0, 1, "Aiko Jr".to_string()));
+    // and Enter stores it
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(data(&app).edits.get(&(0, 1)), Some(&Some("Aiko Jr".to_string())));
+}
+
+#[test]
+fn a_paste_after_a_refused_enter_is_kept_too() {
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Right));
+    app.handle(key(KeyCode::Enter));
+    app.handle(Event::Paste("a\nb\n".into()));
+    assert_eq!(data(&app).pending_edit.as_ref().unwrap().text, "a\nb");
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    assert_eq!(value_dlg(&app).text(), "Aikoa\nb");
+}
+
+#[test]
+fn esc_cancels_the_waiting_edit_and_drops_what_was_typed() {
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('h'));
+    app.handle(ch('i'));
+    assert!(app.handle(key(KeyCode::Esc)).is_empty());
+    assert!(data(&app).pending_edit.is_none());
+    assert!(app.status.as_ref().unwrap().0.contains("2 typed character(s) dropped"), "{:?}", app.status);
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    assert!(data(&app).editor.is_none() && app.dialog.is_none());
+    // keys are commands again
     app.handle(ch('+'));
     assert_eq!(data(&app).added.len(), 1);
+}
+
+#[test]
+fn a_failed_load_drops_the_waiting_edit_with_a_note() {
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Enter));
+    for c in "abc".chars() {
+        app.handle(ch(c));
+    }
+    app.on_msg(Msg::Page { gen: ws(&app).gen, tab: tid(&app), seq: 2, res: Err(err("connection lost")) });
+    assert!(data(&app).editor.is_none() && data(&app).pending_edit.is_none() && app.dialog.is_none());
+    let note = &app.status.as_ref().unwrap().0;
+    assert!(note.contains("page did not load") && note.contains("3 typed character(s) dropped"), "{note}");
+}
+
+#[test]
+fn a_waiting_edit_survives_the_commit_and_opens_after_the_reload() {
+    let mut app = workspace(100, 30, 0);
+    edit_cell(&mut app, 0, 1, "Aiko T");
+    app.handle(ctrl('s'));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('x'));
+    app.on_msg(commit_msg(&app, Ok(Committed { affected: 1, sql: vec!["UPDATE".into()] })));
+    assert!(data(&app).loading && data(&app).editor.is_none(), "still waiting for the reload");
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    let ed = data(&app).editor.as_ref().expect("editor");
+    assert_eq!(ed.le.text(), "Aikox");
+}
+
+#[test]
+fn a_failed_commit_drops_the_waiting_edit() {
+    let mut app = workspace(100, 30, 0);
+    edit_cell(&mut app, 0, 1, "Aiko T");
+    app.handle(ctrl('s'));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('x'));
+    app.on_msg(commit_msg(&app, Err(err("duplicate key"))));
+    assert!(data(&app).pending_edit.is_none() && data(&app).editor.is_none());
+    assert!(app.status.as_ref().unwrap().0.contains("1 typed character(s) dropped"), "{:?}", app.status);
+}
+
+#[test]
+fn a_waiting_edit_is_dropped_when_the_row_is_gone() {
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('q'));
+    let mut p = customers_page();
+    p.rows.truncate(1);
+    app.on_msg(page_msg(&app, 2, p));
+    // the cursor is clamped onto the last row, which is fine; a page with no rows is not
+    assert!(data(&app).editor.is_some());
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('q'));
+    let mut p = customers_page();
+    p.rows.clear();
+    app.on_msg(page_msg(&app, 2, p));
+    assert!(data(&app).editor.is_none() && app.dialog.is_none());
+    assert!(app.status.as_ref().unwrap().0.contains("no cell under the cursor"), "{:?}", app.status);
+}
+
+#[test]
+fn a_waiting_edit_of_another_generation_or_seq_is_not_opened() {
+    let mut app = reloading(100, 30);
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('x'));
+    // an answer of an older request is not the answer
+    app.on_msg(page_msg(&app, 1, customers_page()));
+    assert!(data(&app).pending_edit.is_some() && data(&app).editor.is_none());
+    // a request made in another generation is dropped, not opened
+    let gen = ws(&app).gen;
+    if let Some(Tab::Data(d)) = app.ws.as_mut().unwrap().tabs.get_mut(0) {
+        d.pending_edit.as_mut().unwrap().gen = gen + 1;
+    }
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    assert!(data(&app).editor.is_none() && data(&app).pending_edit.is_none());
+    assert!(app.status.as_ref().unwrap().0.contains("1 typed character(s) dropped"), "{:?}", app.status);
+}
+
+#[test]
+fn typing_with_no_waiting_edit_is_unchanged() {
+    let mut app = workspace(100, 30, 0);
+    app.handle(ch('+'));
+    assert_eq!(data(&app).added.len(), 1);
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('z'));
+    assert_eq!(data(&app).editor.as_ref().unwrap().le.text(), "z");
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('n'));
+    assert_eq!(ws(&app).tabs.len(), 2, "n opens a SQL tab");
+}
+
+#[test]
+fn a_double_click_on_a_busy_tab_waits_for_the_page() {
+    let mut app = reloading(100, 30);
+    let (x, y) = cell_pos(&app, 0, 1);
+    let t0 = Instant::now();
+    app.handle_at(down(x, y), t0);
+    app.handle_at(down(x, y), t0 + Duration::from_millis(50));
+    assert!(data(&app).pending_edit.is_some() && data(&app).editor.is_none());
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    assert!(data(&app).editor.is_some());
 }
 
 #[test]
@@ -1945,7 +2156,10 @@ fn the_dialog_is_refused_while_the_tab_is_busy() {
     assert!(data(&app).loading);
     app.handle(ch('v'));
     assert!(app.dialog.is_none());
-    assert!(app.status.as_ref().is_some_and(|(m, e)| m == BUSY && *e), "{:?}", app.status);
+    assert!(app.status.as_ref().is_some_and(|(m, e)| m == OPENING && *e), "{:?}", app.status);
+    // it opens when the page is back
+    app.on_msg(page_msg(&app, 2, long_page()));
+    assert!(matches!(app.dialog, Some(Dialog::Value(_))));
     // a load that starts while the box is open refuses the apply and keeps the text
     let mut app = long_workspace(100, 30, 0);
     app.handle(ch('v'));

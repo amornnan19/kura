@@ -20,9 +20,8 @@ fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-const SWALLOW: std::time::Duration = std::time::Duration::from_millis(600);
-
 pub const BUSY: &str = "Busy — wait for the last action to finish";
+pub const OPENING: &str = "Opening the editor when the page is ready… (Esc cancels)";
 
 // ---------------------------------------------------------------- geometry
 
@@ -233,6 +232,19 @@ pub struct CellEditor {
     pub null: bool,
 }
 
+/// An Enter, `e`, `v` or double-click that came while the tab was busy. The user is probably
+/// already typing into the cell that has not opened, so what they type waits in `text`.
+pub struct EditRequest {
+    /// The workspace generation it was made in.
+    pub gen: u64,
+    /// The load (or commit) whose answer opens it.
+    pub seq: u64,
+    /// Open the value dialog (`v`) rather than the inline editor.
+    pub dialog: bool,
+    /// Typed or pasted since, to go in at the end of the cell.
+    pub text: String,
+}
+
 pub struct DataTab {
     pub id: u64,
     pub gen: u64,
@@ -256,9 +268,8 @@ pub struct DataTab {
     pub commit_seq: u64,
     /// The changes of the commit in flight, as sent.
     pub sent: Vec<ChangeSpec>,
-    /// After a Busy refusal of an edit, printable keys are swallowed until then: the user was
-    /// probably typing into the cell that did not open.
-    pub swallow_until: Option<std::time::Instant>,
+    /// An edit asked for while the page loads or a commit runs: it opens when that answer comes.
+    pub pending_edit: Option<EditRequest>,
     pub cur: (usize, usize),
     pub row_off: usize,
     pub col_off: usize,
@@ -291,7 +302,7 @@ impl DataTab {
             committing: false,
             commit_seq: 0,
             sent: Vec::new(),
-            swallow_until: None,
+            pending_edit: None,
             cur: (0, 0),
             row_off: 0,
             col_off: 0,
@@ -570,10 +581,11 @@ impl DataTab {
         }
     }
 
-    /// The cursor cell when it may be edited now; otherwise says why not.
-    fn editable_cell(&mut self, fx: &mut Fx) -> Option<(usize, usize)> {
-        if self.busy(fx) {
-            self.swallow_until = Some(std::time::Instant::now() + SWALLOW);
+    /// The cursor cell when it may be edited now; otherwise says why not. While a load or a
+    /// commit is in flight the edit is queued instead, and opens when that answer arrives.
+    fn editable_cell(&mut self, dialog: bool, fx: &mut Fx) -> Option<(usize, usize)> {
+        if self.loading || self.committing {
+            self.queue_edit(dialog, fx);
             return None;
         }
         let (r, c) = self.cur;
@@ -587,22 +599,100 @@ impl DataTab {
         Some((r, c))
     }
 
-    /// Edit the cursor cell: inline, or in the value dialog when the value does not fit its column.
-    fn start_edit(&mut self, fx: &mut Fx) {
-        let Some((r, c)) = self.editable_cell(fx) else { return };
+    fn queue_edit(&mut self, dialog: bool, fx: &mut Fx) {
+        let seq = if self.committing { self.commit_seq } else { self.seq };
+        let text = self.pending_edit.take().map(|p| p.text).unwrap_or_default();
+        self.pending_edit = Some(EditRequest { gen: self.gen, seq, dialog, text });
+        self.say_waiting(fx);
+    }
+
+    fn say_waiting(&self, fx: &mut Fx) {
+        let n = self.pending_edit.as_ref().map_or(0, |p| p.text.chars().count());
+        if n == 0 {
+            fx.warn(OPENING);
+        } else {
+            fx.warn(format!("Opening the editor when the page is ready… ({n} character(s) typed; Esc cancels)"));
+        }
+    }
+
+    /// Keep text typed or pasted while an edit waits to open.
+    pub fn buffer_edit(&mut self, text: &str, fx: &mut Fx) {
+        if let Some(p) = self.pending_edit.as_mut() {
+            p.text.push_str(text);
+        }
+        self.say_waiting(fx);
+    }
+
+    /// Forget the waiting edit and say what was lost with it.
+    fn drop_edit(&mut self, why: &str, fx: &mut Fx) {
+        if let Some(p) = self.pending_edit.take() {
+            let n = p.text.chars().count();
+            fx.warn(format!("Edit not opened: {why}; {n} typed character(s) dropped"));
+        }
+    }
+
+    /// The answer a waiting edit was waiting for has come: open it as Enter would, with what was
+    /// typed meanwhile at the end. `here` is false when the user is no longer on this tab.
+    fn open_queued_edit(&mut self, gen: u64, seq: u64, here: bool, fx: &mut Fx) {
+        let Some(p) = &self.pending_edit else { return };
+        let (dialog, typed) = (p.dialog, p.text.clone());
+        let why = if p.gen != gen || p.seq != seq {
+            "the table was reloaded meanwhile"
+        } else if !here {
+            "you left the tab"
+        } else if self.loading || self.committing {
+            "it is busy again"
+        } else if self.error.is_some() {
+            "the page did not load"
+        } else if self.cur.0 >= self.vrows() || self.cur.1 >= self.columns.len() {
+            "there is no cell under the cursor"
+        } else if self.deleted.contains(&self.cur.0) {
+            "the row is marked for deletion"
+        } else {
+            self.pending_edit = None;
+            fx.note("");
+            let (r, c) = self.cur;
+            return self.open_cell(r, c, dialog, &typed, fx);
+        };
+        self.drop_edit(why, fx);
+    }
+
+    /// Edit the cursor cell: inline, or in the value dialog when asked to or when the value
+    /// (with `typed` at its end) does not fit its column.
+    fn open_cell(&mut self, r: usize, c: usize, dialog: bool, typed: &str, fx: &mut Fx) {
         let v = self.cell(r, c);
-        if let Some(text) = v.as_deref().filter(|t| self.needs_dialog(t, c)) {
-            fx.dialog = Some(Dialog::Value(Box::new(self.new_value(r, c, text, false))));
+        let cur = v.as_deref().unwrap_or("");
+        if dialog || self.needs_dialog(&format!("{cur}{typed}"), c) {
+            let mut dlg = self.new_value(r, c, cur, v.is_none());
+            if !typed.is_empty() {
+                dlg.ta.move_cursor(CursorMove::Bottom);
+                dlg.ta.move_cursor(CursorMove::End);
+                dlg.paste(typed);
+            }
+            fx.dialog = Some(Dialog::Value(Box::new(dlg)));
             return;
         }
-        self.editor = Some(CellEditor { row: r, col: c, null: v.is_none(), le: LineEdit::new(v.as_deref().unwrap_or("")) });
+        let mut le = LineEdit::new(cur);
+        let mut null = v.is_none();
+        if !typed.is_empty() {
+            le.paste(typed);
+            null = false;
+        }
+        self.editor = Some(CellEditor { row: r, col: c, null, le });
+    }
+
+    /// Edit the cursor cell: inline, or in the value dialog when the value does not fit its column.
+    fn start_edit(&mut self, fx: &mut Fx) {
+        if let Some((r, c)) = self.editable_cell(false, fx) {
+            self.open_cell(r, c, false, "", fx);
+        }
     }
 
     /// Open the value dialog on the cursor cell (key `v`).
     fn open_value(&mut self, fx: &mut Fx) {
-        let Some((r, c)) = self.editable_cell(fx) else { return };
-        let v = self.cell(r, c);
-        fx.dialog = Some(Dialog::Value(Box::new(self.new_value(r, c, v.as_deref().unwrap_or(""), v.is_none()))));
+        if let Some((r, c)) = self.editable_cell(true, fx) {
+            self.open_cell(r, c, true, "", fx);
+        }
     }
 
     /// True when `text` would not show whole in column `c`, or has line breaks.
@@ -1019,12 +1109,6 @@ impl Workspace {
         }
     }
 
-    /// True for a plain printable key that must be dropped (see `DataTab::swallow_until`).
-    pub fn swallows(&self, k: &KeyEvent) -> bool {
-        let plain = matches!(k.code, KeyCode::Char(_)) && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        plain && matches!(self.tab(), Some(Tab::Data(d)) if d.editor.is_none() && d.swallow_until.is_some_and(|t| std::time::Instant::now() < t))
-    }
-
     pub fn id(&self) -> &str {
         &self.conn.conn.id
     }
@@ -1191,7 +1275,9 @@ impl Workspace {
 
     // ------------------------------------------------------------ results of core calls
 
-    pub fn on_page(&mut self, tab: u64, seq: u64, res: Result<Page, CoreError>) {
+    pub fn on_page(&mut self, tab: u64, seq: u64, res: Result<Page, CoreError>, fx: &mut Fx) {
+        let gen = self.gen;
+        let here = self.focus == Focus::Content && self.tab().is_some_and(|t| t.id() == tab);
         if let Some(Tab::Data(d)) = self.find(tab) {
             if d.seq != seq {
                 return;
@@ -1203,6 +1289,7 @@ impl Workspace {
                     d.error = Some(e.message);
                 }
             }
+            d.open_queued_edit(gen, seq, here, fx);
         }
     }
 
@@ -1251,23 +1338,30 @@ impl Workspace {
                 fx.note(format!("Committed {} statement(s), {} row(s) affected", c.sql.len(), c.affected));
                 d.clear_pending();
                 d.request(&conn, d.page, fx);
+                // The edit that waited for the commit now waits for the reload that follows it.
+                if let Some(p) = d.pending_edit.as_mut() {
+                    p.seq = d.seq;
+                }
             }
-            Err(e) => match e.needs_confirm {
-                Some(sql) => {
-                    // What is shown is what a yes sends: the changes of this very request.
-                    let changes = std::mem::take(&mut d.sent);
-                    fx.dialog = Some(Dialog::Review {
-                        conn: name,
-                        statements: sql,
-                        yes: "Run".into(),
-                        then: Then::Commit { tab, changes },
-                        scroll: 0,
-                    })
+            Err(e) => {
+                d.drop_edit("the commit did not go through", fx);
+                match e.needs_confirm {
+                    Some(sql) => {
+                        // What is shown is what a yes sends: the changes of this very request.
+                        let changes = std::mem::take(&mut d.sent);
+                        fx.dialog = Some(Dialog::Review {
+                            conn: name,
+                            statements: sql,
+                            yes: "Run".into(),
+                            then: Then::Commit { tab, changes },
+                            scroll: 0,
+                        })
+                    }
+                    None => {
+                        fx.dialog = Some(Dialog::Message { title: "Commit failed".into(), lines: vec![e.message] });
+                    }
                 }
-                None => {
-                    fx.dialog = Some(Dialog::Message { title: "Commit failed".into(), lines: vec![e.message] });
-                }
-            },
+            }
         }
     }
 
@@ -1305,6 +1399,8 @@ impl Workspace {
                         e.le.paste(text);
                         e.null = false;
                     }
+                } else if d.pending_edit.is_some() && d.filter_edit.is_none() {
+                    d.buffer_edit(&text.trim_end_matches(['\n', '\r']).replace("\r\n", "\n").replace('\r', "\n"), fx);
                 } else if let Some(f) = d.filter_edit.as_mut() {
                     f.paste(text);
                 }
@@ -1322,6 +1418,19 @@ impl Workspace {
         let g = geo(size, self.left_user);
         let conn = self.conn.conn.id.clone();
         let c = ctrl(&k);
+        // An edit waits for the page: what is typed is for its cell, and Esc gives it up.
+        if self.focus == Focus::Content {
+            if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active).filter(|t| matches!(t, Tab::Data(d) if d.pending_edit.is_some() && d.filter_edit.is_none())) {
+                match k.code {
+                    KeyCode::Char(ch) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => return d.buffer_edit(ch.encode_utf8(&mut [0; 4]), fx),
+                    KeyCode::Esc => {
+                        let n = d.pending_edit.take().map_or(0, |p| p.text.chars().count());
+                        return fx.note(format!("Edit cancelled; {n} typed character(s) dropped"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Keys that work wherever the focus is.
         match k.code {
             KeyCode::F(1) => return fx.help = true,
