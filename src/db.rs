@@ -233,9 +233,121 @@ pub async fn run_sql_cap(pool: &Pool, sql: &str, cap: usize) -> anyhow::Result<V
     let results = match pool {
         Pool::Sqlite(p) => run_many!(p, &sql, cap),
         Pool::Pg(p) => run_many!(p, &sql, cap),
+        Pool::My(p) if script_has_use(&sql) => run_my_detached(p, &sql, cap).await?,
         Pool::My(p) => run_many!(p, &sql, cap),
     };
     Ok(results)
+}
+
+/// Whether a statement starts with the word `USE`.
+fn starts_with_use(stmt: &str) -> bool {
+    let s = stmt.trim_start();
+    s.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("use")) && s[3..].starts_with(|c: char| c.is_whitespace() || c == '`')
+}
+
+/// Whether a MySQL script may contain a `USE`. Fails closed: the word `use` anywhere outside
+/// quoted strings and identifiers counts, comments included (MySQL runs `/*!USE x*/` and a
+/// `#` line is not split like `--`), because a false alarm only costs one reconnect.
+fn script_has_use(sql: &str) -> bool {
+    #[derive(PartialEq)]
+    enum In {
+        Code,
+        Line,
+        Block,
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut state = In::Code;
+    let mut word = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_alphanumeric() || c == '_' || c == '$' {
+            word.push(c);
+            i += 1;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("use") {
+            return true;
+        }
+        word.clear();
+        let next = chars.get(i + 1).copied();
+        match state {
+            In::Line if c == '\n' => state = In::Code,
+            In::Block if c == '*' && next == Some('/') => {
+                state = In::Code;
+                i += 1;
+            }
+            In::Line | In::Block => {}
+            In::Code if c == '#' || (c == '-' && next == Some('-')) => state = In::Line,
+            In::Code if c == '/' && next == Some('*') => {
+                state = In::Block;
+                i += 1;
+            }
+            In::Code if matches!(c, '\'' | '"' | '`') => {
+                i += 1;
+                while i < chars.len() && chars[i] != c {
+                    // A backslash escapes the next character inside a string.
+                    i += if chars[i] == '\\' && c != '`' { 2 } else { 1 };
+                }
+            }
+            In::Code => {}
+        }
+        i += 1;
+    }
+    word.eq_ignore_ascii_case("use")
+}
+
+/// Run a MySQL script that contains `USE` on one connection, then close that connection
+/// instead of returning it to the pool: it may now sit on another database, and a later
+/// request would silently run there.
+async fn run_my_detached(p: &MySqlPool, sql: &str, cap: usize) -> anyhow::Result<Vec<StatementResult>> {
+    let mut conn = p.acquire().await?;
+    let res: anyhow::Result<Vec<StatementResult>> = async { Ok(run_many!(&mut *conn, sql, cap)) }.await;
+    let _ = sqlx::Connection::close(conn.detach()).await;
+    res
+}
+
+/// Statements MySQL refuses over the prepared-statement protocol (error 1295): `USE`,
+/// `CREATE TRIGGER`, `DROP TRIGGER`. They run over the text protocol instead.
+fn my_text_only(stmt: &str) -> bool {
+    if starts_with_use(stmt) {
+        return true;
+    }
+    let mut words = stmt.split_whitespace().map(|w| w.to_ascii_uppercase());
+    match words.next().as_deref() {
+        Some("DROP") => words.next().as_deref() == Some("TRIGGER"),
+        Some("CREATE") => words.take(8).any(|w| w == "TRIGGER"),
+        _ => false,
+    }
+}
+
+/// `run_in_transaction` for MySQL. With `detach` (the script has a `USE`) the connection is
+/// closed afterwards instead of going back to the pool.
+async fn run_my_tx(p: &MySqlPool, statements: &[String], detach: bool) -> anyhow::Result<u64> {
+    let mut conn = p.acquire().await?;
+    let res: anyhow::Result<u64> = async {
+        let mut affected = 0u64;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        for s in statements {
+            if my_text_only(s) {
+                let mut stream = sqlx::raw_sql(s).fetch_many(&mut *tx);
+                while let Some(item) = stream.try_next().await? {
+                    if let Either::Left(done) = item {
+                        affected += done.rows_affected();
+                    }
+                }
+            } else {
+                affected += sqlx::query(s).persistent(false).execute(&mut *tx).await?.rows_affected();
+            }
+        }
+        tx.commit().await?;
+        Ok(affected)
+    }
+    .await;
+    if detach {
+        let _ = sqlx::Connection::close(conn.detach()).await;
+    }
+    res
 }
 
 /// Run one control statement (`BEGIN`, `ROLLBACK`...) over the text protocol and drain it.
@@ -362,7 +474,7 @@ pub async fn run_in_transaction(pool: &Pool, statements: &[String]) -> anyhow::R
     match pool {
         Pool::Sqlite(p) => tx!(p),
         Pool::Pg(p) => tx!(p),
-        Pool::My(p) => tx!(p),
+        Pool::My(p) => return run_my_tx(p, statements, statements.iter().any(|s| starts_with_use(s))).await,
     }
     Ok(affected)
 }
@@ -868,6 +980,27 @@ mod tests {
         }
         for bad in ["USE", "USE ;", "usekt", "USE kt; INSERT INTO t VALUES (1)", "USE kt INSERT", "USE `a`b`", "USE 'kt'", "used kt", "USE k-t"] {
             assert!(!is_plain_use(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn use_detector_finds_use_statements_in_scripts() {
+        for sql in ["USE other", "SELECT 1; use `other`", "-- c\nUSE\tother;", "/* x */ Use other; SELECT DATABASE()", "SELECT ';'; USE a",
+            "# note\nUSE other", "/*!USE other*/", "/*!50000 USE other */; SELECT DATABASE()", "# it's a note\nUSE other", "-- don't\nUSE other", "SELECT 'a\\'b'; USE x", "SELECT 1 /* it's */; USE x"] {
+            assert!(script_has_use(sql), "{sql:?}");
+        }
+        for sql in ["SELECT 'use x'", "SELECT * FROM used", "SELECT 1; INSERT INTO use_t VALUES (1)", "usekt", "SELECT \"use\", `use` FROM t", "SELECT 'a\\' use'"] {
+            assert!(!script_has_use(sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn mysql_text_protocol_statements_are_the_unpreparable_ones() {
+        for sql in ["USE x", "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW SET new.v = 1", "create trigger t X", "DROP TRIGGER IF EXISTS `t`", "CREATE TEMPORARY TRIGGER t X"] {
+            assert!(my_text_only(sql), "{sql:?}");
+        }
+        for sql in ["CREATE TABLE trigger_log (a INT)", "CREATE TABLE t (a INT)", "DROP TABLE IF EXISTS t", "INSERT INTO t VALUES ('CREATE TRIGGER')", "SET FOREIGN_KEY_CHECKS = 0", "CREATE VIEW v AS SELECT 1"] {
+            assert!(!my_text_only(sql), "{sql:?}");
         }
     }
 

@@ -116,7 +116,7 @@ fn restrict(path: &std::path::Path, mode: u32) {
 }
 
 fn unreadable(e: &dyn std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("Kura could not read connections.json ({e}). The file was left untouched; fix it, or restore the previous version from connections.json.bak, then restart.")
+    anyhow::anyhow!("Kura could not read connections.json ({e}). The file was left untouched; fix it, or restore the previous version from connections.json.bak, then reload.")
 }
 
 impl Store {
@@ -186,22 +186,47 @@ impl Store {
         self.write_json("connections.json", saved)
     }
 
-    /// Query history. A file that does not parse is moved aside and history starts over.
-    pub fn history(&self) -> Vec<HistoryEntry> {
-        let Ok(bytes) = std::fs::read(self.path("history.json")) else {
-            return Vec::new();
-        };
-        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            let aside = format!("history.json.corrupt-{}", now_ms());
-            let _ = std::fs::rename(self.path("history.json"), self.path(&aside));
-            eprintln!("kura: history.json could not be read ({e}); moved it to {aside} and started a new history");
-            Vec::new()
-        })
+    /// Query history. A file that does not parse is moved aside and history starts over;
+    /// any other read error is returned and the file is left alone.
+    pub fn history(&self) -> anyhow::Result<Vec<HistoryEntry>> {
+        let _guard = self.guard();
+        self.history_locked()
     }
 
+    /// `history` for a caller that already holds the store lock.
+    fn history_locked(&self) -> anyhow::Result<Vec<HistoryEntry>> {
+        let path = self.path("history.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => anyhow::bail!("Kura could not read history.json ({e}). The file was left untouched."),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(h) => Ok(h),
+            Err(e) => {
+                let mut aside = format!("history.json.corrupt-{}", now_ms());
+                if self.path(&aside).exists() {
+                    aside = format!("{aside}-{}", uuid::Uuid::new_v4());
+                }
+                let _ = std::fs::rename(&path, self.path(&aside));
+                eprintln!("kura: history.json could not be read ({e}); moved it to {aside} and started a new history");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Append an entry. Callers ignore the result, so a failure is also logged here.
     pub fn push_history(&self, entry: HistoryEntry) -> anyhow::Result<()> {
+        let r = self.push_history_inner(entry);
+        if let Err(e) = &r {
+            eprintln!("kura: history not saved: {e}");
+        }
+        r
+    }
+
+    fn push_history_inner(&self, entry: HistoryEntry) -> anyhow::Result<()> {
         let _guard = self.guard();
-        let mut all = self.history();
+        let mut all = self.history_locked()?;
         all.push(entry);
         if all.len() > HISTORY_LIMIT {
             let drop = all.len() - HISTORY_LIMIT;
@@ -338,7 +363,7 @@ mod tests {
         let dir = temp_dir("hist");
         let store = Store::new(dir.clone()).unwrap();
         std::fs::write(dir.join("history.json"), b"garbage").unwrap();
-        assert!(store.history().is_empty());
+        assert!(store.history().unwrap().is_empty());
         let aside: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -347,7 +372,49 @@ mod tests {
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert_eq!(std::fs::read(dir.join(&aside[0])).unwrap(), b"garbage");
         store.push_history(HistoryEntry { sql: "select 1".into(), ..Default::default() }).unwrap();
-        assert_eq!(store.history().len(), 1);
+        assert_eq!(store.history().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_history_is_an_error_and_never_overwritten() {
+        let dir = temp_dir("histro");
+        let store = Store::new(dir.clone()).unwrap();
+        store.push_history(HistoryEntry { sql: "select 1".into(), ..Default::default() }).unwrap();
+        let path = dir.join("history.json");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read a 000 file; then the case cannot be built here.
+        if std::fs::read(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(store.history().is_err());
+        assert!(store.push_history(HistoryEntry { sql: "select 2".into(), ..Default::default() }).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_corrupt_renames_in_one_millisecond_keep_both_files() {
+        let dir = temp_dir("histtwo");
+        let store = Store::new(dir.clone()).unwrap();
+        // Pre-create the name a rename in this millisecond would pick, for every nearby ms.
+        let now = now_ms();
+        for ms in now..now + 2000 {
+            std::fs::write(dir.join(format!("history.json.corrupt-{ms}")), b"old").unwrap();
+        }
+        std::fs::write(dir.join("history.json"), b"garbage").unwrap();
+        assert!(store.history().unwrap().is_empty());
+        let aside: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("history.json.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 2001, "{}", aside.len());
+        assert_eq!(aside.iter().filter(|n| std::fs::read(dir.join(n)).unwrap() == b"garbage").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

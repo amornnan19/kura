@@ -662,7 +662,7 @@ async fn set_safe_mode(State(s): State<Shared>, Path(id): Path<String>, Json(b):
 }
 
 async fn history(State(s): State<Shared>) -> ApiResult {
-    let mut h = s.store.history();
+    let mut h = s.store.history()?;
     h.reverse();
     Ok(Json(json!({ "history": h })))
 }

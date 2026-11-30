@@ -108,10 +108,19 @@ const S = {
   selected: null,
   history: [],
   ws: null,
+  connError: '',
+  histError: '',
 };
 
 async function loadConnections() {
-  const d = await api('GET', '/connections');
+  let d;
+  try {
+    d = await api('GET', '/connections');
+  } catch (e) {
+    S.connError = e.message;
+    throw e;
+  }
+  S.connError = '';
   S.conns = d.connections;
   S.groups = d.groups || [];
 }
@@ -129,13 +138,17 @@ function renderWelcome() {
     .some((v) => String(v || '').toLowerCase().includes(q));
   let list = '';
   if (S.view === 'history') {
-    list = S.history.length
+    list = S.histError
+      ? `<div class="empty"><div>${h(S.histError)}</div></div>`
+      : S.history.length
       ? S.history.map((e) => `<div class="hist"><div class="when">${h(e.connection_name)} · ${h(new Date(e.at_ms).toLocaleString())}${e.ok ? '' : ' · <span class="msg-err">failed</span>'}</div><pre>${h(e.sql)}</pre></div>`).join('')
         + '<div style="padding:10px 8px"><button id="clear-hist">Clear history</button></div>'
       : '<div class="empty">No query history yet</div>';
   } else {
     const shown = S.conns.filter(match);
-    if (!S.conns.length) {
+    if (S.connError) {
+      list = `<div class="empty"><div><b>Kura could not read your saved connections</b><span class="sub">${h(S.connError)}</span><span class="sub">The file is in Kura's data folder.</span></div></div>`;
+    } else if (!S.conns.length) {
       list = '<div class="empty"><div>No connection, "right click" to create a new connection<span class="sub">or <span class="link" id="b-sample">open the sample database</span></span></div></div>';
     } else if (!shown.length) {
       list = '<div class="empty">No connection matches your search</div>';
@@ -191,7 +204,18 @@ function renderWelcome() {
   <input type="file" id="import-file" accept=".json,application/json" class="hidden">`;
 
   $('#v-conn').onclick = () => { S.view = 'connections'; renderWelcome(); };
-  $('#v-hist').onclick = async () => { S.view = 'history'; S.history = (await api('GET', '/history')).history; renderWelcome(); };
+  $('#v-hist').onclick = async () => {
+    S.view = 'history';
+    try {
+      S.history = (await api('GET', '/history')).history;
+      S.histError = '';
+    } catch (e) {
+      S.history = [];
+      S.histError = e.message;
+      toast(e.message, true);
+    }
+    renderWelcome();
+  };
   $('#b-new').onclick = () => connectionDialog(null);
   $('#b-group').onclick = newGroup;
   $('#b-theme').onclick = (e) => themeMenu(e);
@@ -1349,6 +1373,7 @@ function syncNote(targetId) {
 
 async function syncDialog(sourceId) {
   if (!S.conns.length) await loadConnections().catch(() => {});
+  if (S.connError) { toast(S.connError, true); return; }
   if (S.conns.length < 2) { toast('Sync needs two connections: add another one first.', true); return; }
   const opts = (sel) => S.conns.map((c) => `<option value="${h(c.id)}" ${c.id === sel ? 'selected' : ''}>${h(c.name)} · ${h(driverName(c.driver))}</option>`).join('');
   const src = sourceId || S.conns[0].id;

@@ -16,17 +16,126 @@ pub fn split_sql(sql: &str) -> Vec<String> {
     split_sql_with(sql, true, true)
 }
 
+/// One token of a statement as `TriggerBody` sees it; quotes and comments arrive as `Sym('\'')`
+/// or not at all, never as words.
+enum Tok<'a> {
+    Word(&'a str),
+    Sym(char),
+}
+
+/// Follows the tokens of one statement to tell whether a `;` sits inside the body of a
+/// `CREATE TRIGGER` (a `BEGIN … END` block, or a bare `IF … END IF`). Words in quotes and
+/// comments never reach it.
+#[derive(Default)]
+struct TriggerBody {
+    words: Vec<String>,
+    is_trigger: bool,
+    depth: i32,
+    /// The previous token: an upper-cased word or one symbol character.
+    prev: String,
+    /// The previous token was `.`: the word after it is a column name, never a keyword.
+    after_dot: bool,
+    /// An `END` was just seen; `IF`, `CASE`... right after it belong to it.
+    after_end: bool,
+    /// `REPEAT` seen; `REPEAT(` is the string function, anything else opens a block.
+    repeat: bool,
+}
+
+/// Tokens after which a statement can start: an `IF` there is the statement, anywhere else
+/// it is the `IF()` function.
+const STATEMENT_START: [&str; 9] = [";", "BEGIN", "THEN", "ELSE", "DO", "REPEAT", "LOOP", ":", "ROW"];
+
+impl TriggerBody {
+    fn tok(&mut self, t: Tok) {
+        let key = match &t {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            Tok::Sym(c) => c.to_string(),
+        };
+        self.step(&t, &key);
+        self.prev = key;
+    }
+
+    fn step(&mut self, t: &Tok, key: &str) {
+        let dot = std::mem::take(&mut self.after_dot);
+        if matches!(t, Tok::Sym('.')) {
+            self.after_dot = true;
+            return;
+        }
+        let Tok::Word(_) = t else {
+            if std::mem::take(&mut self.repeat) && !matches!(t, Tok::Sym('(')) {
+                self.depth += 1;
+            }
+            self.after_end = false;
+            return;
+        };
+        if dot {
+            return;
+        }
+        let w = key;
+        if std::mem::take(&mut self.after_end) && matches!(w, "IF" | "CASE" | "LOOP" | "WHILE" | "REPEAT") {
+            return;
+        }
+        if std::mem::take(&mut self.repeat) {
+            self.depth += 1;
+        }
+        if self.words.len() < 10 {
+            self.words.push(w.to_string());
+            if !self.is_trigger && w == "TRIGGER" && self.words[0] == "CREATE" {
+                const OTHER: [&str; 9] = ["TABLE", "VIEW", "INDEX", "FUNCTION", "PROCEDURE", "EVENT", "SEQUENCE", "SCHEMA", "DATABASE"];
+                self.is_trigger = !self.words[1..self.words.len() - 1].iter().any(|x| OTHER.contains(&x.as_str()));
+            }
+        }
+        if self.is_trigger {
+            match w {
+                // A CASE expression is closed by a plain END, so it counts like a block.
+                "BEGIN" | "CASE" | "WHILE" | "LOOP" => self.depth += 1,
+                // `IF` opens a block only where a statement can start (`FOR EACH ROW IF` included); elsewhere it is the `IF()` function, and `TRIGGER IF NOT EXISTS`
+                // is a header clause.
+                "IF" if STATEMENT_START.contains(&self.prev.as_str()) => self.depth += 1,
+                "REPEAT" => self.repeat = true,
+                "END" => {
+                    self.depth = (self.depth - 1).max(0);
+                    self.after_end = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A `;` was reached: whether it ends the statement.
+    fn semicolon_ends(&mut self) -> bool {
+        self.repeat = false;
+        self.after_end = false;
+        self.after_dot = false;
+        self.prev = ";".to_string();
+        self.depth == 0
+    }
+}
+
 /// `split_sql` with the dialect-specific lexing switchable: MySQL-style `\'` escapes
 /// and Postgres `$tag$` strings.
 fn split_sql_with(sql: &str, backslash_escapes: bool, dollar_quotes: bool) -> Vec<String> {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut word = String::new();
+    let mut trig = TriggerBody::default();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if !word.is_empty() {
+            trig.tok(Tok::Word(&word));
+            word.clear();
+        }
         let next = chars.get(i + 1).copied();
         if c == '\'' || c == '"' || c == '`' {
+            trig.tok(Tok::Sym('\''));
             cur.push(c);
             i += 1;
             while i < chars.len() {
@@ -68,6 +177,7 @@ fn split_sql_with(sql: &str, backslash_escapes: bool, dollar_quotes: bool) -> Ve
                 j += 1;
             }
             if j < chars.len() && chars[j] == '$' {
+                trig.tok(Tok::Sym('\''));
                 let tag: String = chars[i..=j].iter().collect();
                 cur.push_str(&tag);
                 i = j + 1;
@@ -85,12 +195,21 @@ fn split_sql_with(sql: &str, backslash_escapes: bool, dollar_quotes: bool) -> Ve
             }
         }
         if c == ';' {
+            if !trig.semicolon_ends() {
+                cur.push(c);
+                i += 1;
+                continue;
+            }
             if !cur.trim().is_empty() {
                 out.push(cur.trim().to_string());
             }
             cur.clear();
+            trig = TriggerBody::default();
             i += 1;
             continue;
+        }
+        if !c.is_whitespace() {
+            trig.tok(Tok::Sym(c));
         }
         cur.push(c);
         i += 1;
@@ -598,6 +717,8 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
         Dialect::Pg => {}
     }
     let mut after: Vec<String> = Vec::new();
+    let mut trigger_creates: Vec<String> = Vec::new();
+    let mut seen_functions = std::collections::HashSet::new();
     let base_tables: Vec<&TableInfo> = tables.iter().filter(|t| t.kind != "view").collect();
     let views: Vec<&TableInfo> = tables.iter().filter(|t| t.kind == "view").collect();
 
@@ -610,7 +731,11 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
         let cols = db::table_columns(pool, &t.schema, &t.name).await?;
         let target = quote_ident(to, &t.name);
         if opt.structure {
+            // Triggers only travel between databases of the same kind; their bodies are
+            // dialect-specific. They are created last so the data load does not fire them.
+            let trig = if same { triggers(pool, t, &mut seen_functions).await? } else { Triggers::default() };
             if opt.drop {
+                out.extend(trig.drops);
                 out.push(format!(
                     "DROP TABLE IF EXISTS {target}{}",
                     if to == Dialect::Pg { " CASCADE" } else { "" }
@@ -631,6 +756,7 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
             if same {
                 after.extend(indexes_and_keys(pool, t).await?);
             }
+            trigger_creates.extend(trig.creates);
         }
         if opt.data {
             // Binary columns are hex-encoded by the database so no byte is lost on the way; in
@@ -694,6 +820,7 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
         }
     }
     out.extend(after);
+    out.extend(trigger_creates);
     if opt.structure && same {
         for v in &views {
             let sql = match from {
@@ -721,6 +848,123 @@ pub async fn dump(pool: &Pool, tables: &[TableInfo], to: Dialect, opt: &DumpOpti
     }
     if to == Dialect::My {
         out.push("SET FOREIGN_KEY_CHECKS = 1".to_string());
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Triggers {
+    drops: Vec<String>,
+    creates: Vec<String>,
+}
+
+/// Remove `DEFINER=user@host` from a MySQL `CREATE ... TRIGGER`: the user usually does
+/// not exist on the server the backup is restored to.
+fn strip_definer(sql: &str) -> String {
+    let Some(start) = sql.to_ascii_uppercase().find("DEFINER=") else {
+        return sql.to_string();
+    };
+    let from = start + "DEFINER=".len();
+    let mut end = sql.len();
+    let mut quote: Option<char> = None;
+    for (off, ch) in sql[from..].char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '`' | '\'' | '"') => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                end = from + off;
+                break;
+            }
+            None => {}
+        }
+    }
+    let (head, tail) = (sql[..start].trim_end(), sql[end..].trim_start());
+    format!("{head} {tail}")
+}
+
+/// Triggers of one table, as the statements that recreate them (and, where the table drop
+/// does not already take them along, drop them first). A Postgres function is emitted once.
+async fn triggers(pool: &Pool, t: &TableInfo, seen_functions: &mut std::collections::HashSet<String>) -> anyhow::Result<Triggers> {
+    let d = pool.dialect();
+    let mut out = Triggers::default();
+    match d {
+        Dialect::Sqlite => {
+            let r = db::query_all(pool, &format!("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL AND tbl_name = {}", quote_literal(d, &t.name))).await?;
+            for row in r.rows {
+                if let (Some(Some(name)), Some(Some(sql))) = (row.first(), row.get(1)) {
+                    out.drops.push(format!("DROP TRIGGER IF EXISTS {}", quote_ident(d, name)));
+                    out.creates.push(sql.clone());
+                }
+            }
+        }
+        Dialect::Pg => {
+            // Tables are restored unqualified, so only the default schema travels.
+            if !(t.schema.is_empty() || t.schema == "public") {
+                return Ok(out);
+            }
+            // `DROP TABLE ... CASCADE` already drops a table's triggers.
+            let rel = quote_literal(d, &table_ref(d, "public", &t.name));
+            let r = db::query_all(
+                pool,
+                &format!(
+                    "SELECT t.tgfoid::text, n.nspname, \
+                            EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = t.tgfoid AND d.deptype = 'e')::text, \
+                            CASE WHEN n.nspname = 'public' THEN pg_get_functiondef(t.tgfoid) END, \
+                            pg_get_triggerdef(t.oid), t.tgenabled::text, t.tgname \
+                     FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid JOIN pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE t.tgrelid = {rel}::regclass AND NOT t.tgisinternal ORDER BY t.tgname"
+                ),
+            )
+            .await?;
+            for row in r.rows {
+                let cell = |i: usize| row.get(i).cloned().flatten();
+                let (Some(oid), Some(schema), Some(ext), Some(def)) = (cell(0), cell(1), cell(2), cell(4)) else { continue };
+                // A function of an extension is not restorable from here (the extension may
+                // be missing in the target): the trigger is left out. PostgreSQL's own
+                // `pg_catalog` functions exist everywhere, so only the trigger is emitted.
+                // Any other function must be in `public`, the only schema that travels.
+                if ext == "true" || ext == "t" {
+                    continue;
+                }
+                if schema != "pg_catalog" {
+                    let Some(func) = cell(3).filter(|_| schema == "public") else { continue };
+                    if seen_functions.insert(oid) {
+                        out.creates.push(func);
+                    }
+                }
+                out.creates.push(def);
+                let state = match cell(5).as_deref() {
+                    Some("D") => "DISABLE",
+                    Some("R") => "ENABLE REPLICA",
+                    Some("A") => "ENABLE ALWAYS",
+                    _ => "",
+                };
+                if let (false, Some(name)) = (state.is_empty(), cell(6)) {
+                    out.creates.push(format!("ALTER TABLE {} {state} TRIGGER {}", quote_ident(d, &t.name), quote_ident(d, &name)));
+                }
+            }
+        }
+        Dialect::My => {
+            let r = db::query_all(
+                pool,
+                &format!(
+                    "SELECT trigger_name FROM information_schema.triggers WHERE event_object_schema = DATABASE() AND event_object_table = {} \
+                     ORDER BY action_timing, event_manipulation, action_order, created, trigger_name",
+                    quote_literal(d, &t.name)
+                ),
+            )
+            .await?;
+            for row in r.rows {
+                let Some(Some(name)) = row.first() else { continue };
+                let c = db::query_all(pool, &format!("SHOW CREATE TRIGGER {}", quote_ident(d, name))).await?;
+                let at = c.columns.iter().position(|n| n.eq_ignore_ascii_case("SQL Original Statement")).unwrap_or(2);
+                if let Some(sql) = c.rows.first().and_then(|r| r.get(at).cloned().flatten()) {
+                    out.drops.push(format!("DROP TRIGGER IF EXISTS {}", quote_ident(d, name)));
+                    out.creates.push(strip_definer(&sql));
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -778,6 +1022,129 @@ pub fn script_text(name: &str, d: Dialect, stmts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_bodies_stay_in_one_statement() {
+        let sqlite = "CREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE t SET v='x;y' WHERE id=new.id; INSERT INTO log VALUES (1); END; SELECT 1";
+        let r = split_sql_for(Dialect::Sqlite, sqlite);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(r[0].ends_with("VALUES (1); END"), "{r:?}");
+        assert_eq!(r[1], "SELECT 1");
+        let my = "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN IF new.v IS NULL THEN SET new.v = 'a;b'; END IF; END; SELECT 1";
+        let r = split_sql_for(Dialect::My, my);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(r[0].ends_with("END IF; END"), "{r:?}");
+        let pg = "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f(); SELECT 1";
+        assert_eq!(split_sql_for(Dialect::Pg, pg).len(), 2);
+        // A single-statement MySQL body has no BEGIN and ends at its first `;`.
+        assert_eq!(split_sql_for(Dialect::My, "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET new.v = 1; SELECT 1").len(), 2);
+        // CASE expressions and statements inside a body.
+        let case = "CREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE t SET v = CASE WHEN new.a THEN 1 ELSE 2 END; INSERT INTO log VALUES (1); END; SELECT 1";
+        assert_eq!(split_sql_for(Dialect::Sqlite, case).len(), 2);
+        let case_stmt = "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN CASE new.a WHEN 1 THEN SET new.b = 1; END CASE; SET new.c = 2; END; SELECT 1";
+        assert_eq!(split_sql_for(Dialect::My, case_stmt).len(), 2);
+    }
+
+    #[test]
+    fn trigger_body_edge_forms() {
+        let n = |d, sql: &str| split_sql_for(d, sql).len();
+        // A bare IF body has no BEGIN.
+        let r = split_sql_for(Dialect::My, "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SELECT 1");
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(r[0].ends_with("END IF"), "{r:?}");
+        assert_eq!(n(Dialect::My, "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW IF (NEW.a < 0) THEN SET NEW.a = 0; END IF; SELECT 1"), 2);
+        assert_eq!(n(Dialect::My, "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW IF NOT NEW.a THEN SET NEW.a = 0; END IF; SELECT 1"), 2);
+        // Columns named like keywords, after a dot.
+        assert_eq!(n(Dialect::My, "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN SET NEW.end = OLD.begin; SET NEW.case = 1; SET NEW.v = 2; END; SELECT 1"), 2);
+        assert_eq!(n(Dialect::My, "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW SET NEW.begin = 1; SELECT 1"), 2);
+        assert_eq!(n(Dialect::Sqlite, "CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE x SET v = new.end, w = new.begin WHERE id = new.id; DELETE FROM y; END; SELECT 1"), 2);
+        // END closing a CASE expression, then an IF() call: not `END IF`.
+        let call = "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN SET NEW.a = (CASE WHEN 1 THEN 2 END) + IF(1, 2, 3); SET NEW.b = 1; END; SELECT 1";
+        assert_eq!(n(Dialect::My, call), 2);
+        // Loops and a REPEAT() call.
+        assert_eq!(n(Dialect::My, "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN WHILE NEW.a < 3 DO SET NEW.a = NEW.a + 1; END WHILE; SET NEW.s = REPEAT('a', 2); END; SELECT 1"), 2);
+        // IF NOT EXISTS is a header clause.
+        let r = split_sql_for(Dialect::Sqlite, "CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON x BEGIN SELECT 1; SELECT 2; END; SELECT 3");
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(n(Dialect::Sqlite, "CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON x BEGIN SELECT 1; END; SELECT 3"), 2);
+    }
+
+    #[test]
+    fn if_is_a_block_only_where_a_statement_starts() {
+        let head = "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW ";
+        for body in [
+            "BEGIN IF (SELECT COUNT(*) FROM t2) > 0 THEN SET NEW.b = 1; END IF; SET NEW.a = 9; END",
+            "BEGIN IF (NEW.a > 0) AND (NEW.b IS NULL) THEN SET NEW.b = 1; END IF; END",
+            "BEGIN IF(NEW.a, 1, 0) = 1 THEN SET NEW.b = 1; END IF; END",
+            "BEGIN SET NEW.c = CASE WHEN IF(NEW.a,1,0) THEN 1 ELSE 2 END; END",
+            "BEGIN SET NEW.c = IF(NEW.a > 0, 1, 2); SET NEW.d = 1; END",
+            "IF (NEW.a < 0) THEN SET NEW.a = 0; END IF",
+            "BEGIN IF NEW.a THEN SET NEW.b = 1; ELSEIF NEW.c THEN SET NEW.b = 2; ELSE IF NEW.d THEN SET NEW.b = 3; END IF; END IF; END",
+        ] {
+            let sql = format!("{head}{body}; SELECT 1");
+            let r = split_sql_for(Dialect::My, &sql);
+            assert_eq!(r.len(), 2, "{sql}\n{r:?}");
+            assert_eq!(r[1], "SELECT 1");
+        }
+    }
+
+    #[test]
+    fn trigger_words_in_quotes_and_comments_do_not_count() {
+        // A quoted BEGIN would otherwise keep the statement open past the first `;`.
+        let a = "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f('BEGIN'); SELECT 1";
+        assert_eq!(split_sql_for(Dialect::Pg, a).len(), 2, "{:?}", split_sql_for(Dialect::Pg, a));
+        let b = "CREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 'END'; -- END\n SELECT 2; END; SELECT 1";
+        assert_eq!(split_sql_for(Dialect::Sqlite, b).len(), 2, "{:?}", split_sql_for(Dialect::Sqlite, b));
+        let c = "CREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; /* END */ SELECT 2; END; SELECT 1";
+        assert_eq!(split_sql_for(Dialect::Sqlite, c).len(), 2);
+        // Not a trigger: a table named like one, and a plain BEGIN/END script.
+        assert_eq!(split_sql_for(Dialect::Sqlite, "CREATE TABLE trigger_log (a); BEGIN; SELECT 1; END").len(), 4);
+        assert_eq!(split_sql_for(Dialect::Pg, "CREATE TABLE trigger (a); SELECT 1").len(), 2);
+    }
+
+    #[test]
+    fn definer_is_stripped() {
+        assert_eq!(strip_definer("CREATE DEFINER=`root`@`%` TRIGGER t BEFORE INSERT ON x FOR EACH ROW SET new.a = 1"), "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW SET new.a = 1");
+        assert_eq!(strip_definer("CREATE DEFINER='a b'@'h' TRIGGER t X"), "CREATE TRIGGER t X");
+        assert_eq!(strip_definer("CREATE TRIGGER t X"), "CREATE TRIGGER t X");
+    }
+
+    #[tokio::test]
+    async fn sqlite_triggers_survive_backup_and_do_not_fire_on_restore() {
+        let dir = std::env::temp_dir().join(format!("kura-trig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, _) = sqlite_file(&dir, "a.db").await;
+        let (b, _) = sqlite_file(&dir, "b.db").await;
+        let db::Pool::Sqlite(ap) = &a else { unreachable!() };
+        sqlx::raw_sql(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE log (n INTEGER); \
+             CREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE log SET n = n + 1; INSERT INTO log VALUES (100); END; \
+             INSERT INTO t VALUES (1, 'a;b'), (2, 'c')",
+        )
+        .execute(ap)
+        .await
+        .unwrap();
+        let tables = db::list_tables(&a).await.unwrap();
+        let src_log = db::query_all(&a, "SELECT count(*) FROM log").await.unwrap().rows;
+        for drop in [false, true] {
+            let opt = DumpOptions { structure: true, data: true, drop };
+            let stmts = dump(&a, &tables, Dialect::Sqlite, &opt).await.unwrap();
+            if drop {
+                assert!(stmts.iter().any(|s| s == "DROP TRIGGER IF EXISTS \"trg\""), "{stmts:?}");
+            }
+            let script = script_text("a", Dialect::Sqlite, &stmts);
+            db::run_in_transaction(&b, &split_sql_for(Dialect::Sqlite, &script)).await.unwrap();
+            let q = |sql: &'static str| db::query_all(&b, sql);
+            assert_eq!(q("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg'").await.unwrap().rows[0][0].as_deref(), Some("1"));
+            // The copied rows did not fire it: the log holds what the source holds.
+            assert_eq!(q("SELECT count(*) FROM log").await.unwrap().rows, src_log);
+            // A new insert does.
+            sqlx::raw_sql("INSERT INTO t VALUES (3, 'z')").execute(match &b { db::Pool::Sqlite(p) => p, _ => unreachable!() }).await.unwrap();
+            assert_eq!(q("SELECT count(*) FROM log").await.unwrap().rows[0][0], Some((src_log[0][0].as_deref().unwrap().parse::<i64>().unwrap() + 1).to_string()));
+            sqlx::raw_sql("DELETE FROM t WHERE id = 3").execute(match &b { db::Pool::Sqlite(p) => p, _ => unreachable!() }).await.unwrap();
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn is_write_catches_known_bypasses() {
