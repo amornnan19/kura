@@ -6,9 +6,12 @@
 
 mod app;
 mod appsync;
+mod clip;
 mod ddldlg;
 mod filedlg;
 mod files;
+mod groups;
+mod history;
 mod model;
 mod ui;
 mod widgets;
@@ -151,12 +154,27 @@ pub async fn run(core: Core) -> anyhow::Result<()> {
                 Some(Err(e)) => break Err(e.into()),
                 None => break Ok(()),
             },
-            Some(msg) = rx.recv() => {
+            Some(mut msg) = rx.recv() => {
+                send_osc52(&mut terminal, &mut msg);
                 pending.extend(app.on_msg(msg));
-                while let Ok(more) = rx.try_recv() {
+                while let Ok(mut more) = rx.try_recv() {
+                    send_osc52(&mut terminal, &mut more);
                     pending.extend(app.on_msg(more));
                 }
             }
+        }
+    }
+}
+
+/// A copy that fell back to OSC 52 left its sequence in the answer: write it to the terminal
+/// here, between two draws, so it cannot land in the middle of one.
+fn send_osc52(terminal: &mut Terminal<CrosstermBackend<Stdout>>, msg: &mut Msg) {
+    use std::io::Write;
+    if let Msg::Copied { res: Ok(done) } = msg {
+        if let Some(seq) = done.osc52.take() {
+            let out = terminal.backend_mut();
+            let _ = out.write_all(seq.as_bytes());
+            let _ = out.flush();
         }
     }
 }
@@ -295,6 +313,23 @@ async fn exec(core: &Core, action: Action) -> Msg {
             let res = typed(core.ddl(&conn, &req.schema, &table, &ops, preview, confirmed).await);
             Msg::Ddl { gen, form, req, preview, res }
         }
+        Action::LoadHistory { seq } => {
+            let res = typed::<model::HistoryList>(core.history().await).map(|l| l.history);
+            let offset = tokio::task::spawn_blocking(history::local_offset).await.unwrap_or(0);
+            Msg::History { seq, offset, res }
+        }
+        Action::ClearHistory => Msg::HistoryCleared(unit(core.clear_history().await)),
+        Action::Copy { text } => Msg::Copied { res: clip::copy(text).await.map_err(plain) },
+        Action::Group { name, op } => {
+            let (rename_to, delete) = match &op {
+                app::GroupOp::New => (None, false),
+                app::GroupOp::Rename(to) => (Some(to.clone()), false),
+                app::GroupOp::Delete => (None, true),
+            };
+            let res = unit(core.group_action(&name, rename_to, delete).await);
+            Msg::Grouped { name, op, res }
+        }
+        Action::Duplicate { conn } => Msg::Duplicated(typed(core.create_connection(conn).await)),
         Action::Structure { gen, conn, entry, seq } => {
             let table = entry.label();
             let res = typed::<model::Structure>(core.table_structure(&conn, &entry.schema, &entry.name).await).map(|s| s.columns.into_iter().map(|c| c.name).collect());

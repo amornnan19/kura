@@ -31,6 +31,7 @@ always apply. Two terminal UIs can run on one data folder at the same time.
 Keys (press `?` for the list in the app):
 
 - Connections: `Up`/`Down` move, `Enter` connect, `/` search, `n` new, `e` edit, `d` delete, `q` quit.
+  `D` duplicates the connection (see Groups), `g` opens the group menu, `H` the query history.
 - Workspace: `Tab` moves between the tables pane and the tab, `F7`/`F8` switch tabs, `x` closes a
   tab, `n` opens a SQL tab, `s` (or `F4`) sets Safe Mode, `d` (or `F3`) disconnects.
 - Data tab: arrows move, `Enter` edits a cell, `+` adds a row, `-` deletes one, `u` undoes,
@@ -70,10 +71,34 @@ Keys (press `?` for the list in the app):
   `[+]` button) opens a new-table form with a column list (`+`/`-` in the list add and remove columns).
   Every change shows its SQL first and runs only after `y`; Safe Mode still applies (level 1 asks,
   level 2 refuses). A MySQL column with AUTO_INCREMENT or ON UPDATE is not changed here (use a SQL query, so the attribute is kept). Views are listed but not changed here, and changes wait for pending cell edits.
+- Groups: `g` (or `[Groups]`) opens a menu for the group under the cursor: new group, rename, delete
+  (its connections move to no group; nothing is deleted, and it asks first). A group with no
+  connection still shows its header. Group headers are stops of `Up`/`Down`/`PgUp`/`PgDn`/`Home`/`End`;
+  on one, `Enter` or `Left`/`Right` (or a click on it) folds and opens the group for the session
+  (`Left` on a connection goes up to its header). A
+  connection moves between groups through the Group field of its form. `D` saves a copy named
+  `<name> copy` (`copy 2`, ...) with every setting but the password, which Kura never shows, and opens
+  its form: type the password there to save it.
+- History: `H` (or `[History]`) lists every statement Kura recorded, newest first, with its time, a
+  check or a cross for success, and the connection (marked deleted when it is gone). In a workspace it
+  starts on that connection and `a` switches to all of them (a connection shows its current name;
+  one that is gone shows the stored name marked deleted). `H` waits while a connect is under way. `/` filters by SQL or connection name,
+  `v` shows the whole SQL, `Enter` opens it in a new SQL tab (not run; from the connections screen it
+  connects first), `c` copies it, and `X` deletes all of the history after a question that only `y`
+  (or a click on the button) answers. `Esc` closes. `H` is a letter inside a text field.
+- Copy: in a data grid and in SQL results `y` copies the cell (NULL is empty) and `Y` the row as
+  tab-separated text (tabs and line breaks become `\t`, `\n`); in the tables pane `y` copies the
+  table name (with its schema on Postgres unless it is `public`); the value box has a `[Copy]`
+  button, and `c` copies in the history. Kura runs `pbcopy`, or `wl-copy` or `xclip` where found, and
+  otherwise asks the terminal through OSC 52 (in tmux set `set-clipboard on`); Kura cannot tell
+  whether a terminal accepted that, so it says "Sent to the terminal", not "Copied", and refuses more
+  than 750 KB on that path. On Linux `wl-copy` is tried first, then `xclip`. More than 1 MB is not
+  copied at all. `y` and `Y` are letters inside a text field. `KURA_CLIPBOARD=osc52` forces OSC 52 and
+  `KURA_CLIPBOARD=cmd:/path/to/program` hands the text to that program on stdin instead, for tests.
 - `Ctrl+C` quits from anywhere (it asks first when edits are pending); the terminal is restored on exit, on errors, on panics and on SIGTERM/SIGHUP. Pasting text (bracketed paste) goes into the focused field only.
 
 Mouse: click to select or open, double-click a cell to edit it, click a column header to
-sort, click the buttons (`Commit`, `Run`, `Disconnect`, the Safe Mode label), scroll with the
+sort, click the buttons (`Commit`, `Run`, `Disconnect`, `History`, the Safe Mode label), scroll with the
 wheel and drag the divider between the panes. To select text with the mouse, hold `Shift`
 (`Option` in some macOS terminals) while you drag, because the app owns the mouse. Terminals
 without mouse support still work with the keyboard alone.

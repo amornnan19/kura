@@ -189,6 +189,8 @@ fn connections_list_orders_ungrouped_first_then_groups() {
 #[test]
 fn enter_connects_to_the_selected_connection() {
     let mut app = new_app(100, 30);
+    // Alpha, the Work header (a stop of its own), Beta
+    app.handle(key(KeyCode::Down));
     app.handle(key(KeyCode::Down));
     let a = app.handle(key(KeyCode::Enter));
     assert!(matches!(a.as_slice(), [Action::Connect(id)] if id == "b"), "{a:?}");
@@ -3943,6 +3945,8 @@ fn ctrl_y_reads_the_tables_and_opens_the_form_with_every_other_connection() {
 #[test]
 fn y_on_the_connections_screen_syncs_from_the_selected_connection() {
     let mut app = sync_list_app(120, 40, "postgres", 0);
+    // Alpha, the Work header, Beta
+    app.handle(key(KeyCode::Down));
     app.handle(key(KeyCode::Down));
     let a = app.handle(ch('y'));
     assert!(matches!(a.as_slice(), [Action::SyncTables { conn, .. }] if conn == "b"), "{a:?}");
@@ -5116,4 +5120,979 @@ fn changing_a_mysql_column_with_auto_increment_or_on_update_is_refused() {
     // a plain column opens the form, with its quoted default as typed
     app.handle(key(KeyCode::Enter));
     assert!(screen(&app).contains("Change column") && screen(&app).contains("'abc'"), "{}", screen(&app));
+}
+
+// ---------------------------------------------------------------- history, groups, copy
+
+fn hentry(id: &str, name: &str, sql: &str, at: u64, ok: bool) -> crate::store::HistoryEntry {
+    crate::store::HistoryEntry { connection_id: id.into(), connection_name: name.into(), sql: sql.into(), at_ms: at, ok }
+}
+
+/// Newest first, as `Core::history` lists them: two on Alpha (one failed), one on Beta, one on a
+/// connection that is gone.
+fn some_history() -> Vec<crate::store::HistoryEntry> {
+    vec![
+        hentry("a", "Alpha", "SELECT * FROM customers", 1_700_000_300_000, true),
+        hentry("b", "Beta", "SELECT 2", 1_700_000_200_000, true),
+        hentry("a", "Alpha", "\n  UPDATE customers SET city = 'x'", 1_700_000_100_000, false),
+        hentry("z", "Gone DB", "DROP TABLE old", 1_700_000_000_000, true),
+    ]
+}
+
+fn history_msg(app: &App, entries: Vec<crate::store::HistoryEntry>) -> Msg {
+    Msg::History { seq: app.history.as_ref().expect("history open").seq, offset: 0, res: Ok(entries) }
+}
+
+fn hview(app: &App) -> &super::history::HistoryView {
+    app.history.as_ref().expect("history open")
+}
+
+fn open_history_on(app: &mut App) {
+    let a = app.handle(ch('H'));
+    assert!(matches!(a.as_slice(), [Action::LoadHistory { .. }]), "{a:?}");
+    app.on_msg(history_msg(app, some_history()));
+}
+
+fn copied(actions: &[Action]) -> Option<&str> {
+    match actions {
+        [Action::Copy { text }] => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn is_clear(a: &[Action]) -> bool {
+    a.iter().any(|a| matches!(a, Action::ClearHistory))
+}
+
+#[test]
+fn h_opens_the_history_on_both_screens_and_it_lists_newest_first() {
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    assert!(hview(&app).scope.is_none() && hview(&app).all);
+    let s = screen(&app);
+    assert!(s.contains("History · all connections · 4 of 4") && !s.contains("Kura"), "{s}");
+    let lines: Vec<&str> = s.lines().collect();
+    assert!(lines[2].contains("SELECT * FROM customers") && lines[2].contains("✓") && lines[2].contains("Alpha"), "{}", lines[2]);
+    // the first line that says something, a failed run, and a connection that is gone
+    assert!(lines[4].contains("UPDATE customers") && lines[4].contains("✗"), "{}", lines[4]);
+    assert!(lines[5].contains("Gone DB (deleted)") && !lines[2].contains("(deleted)"), "{}", lines[5]);
+    assert!(lines[2].contains("2023-11-14 22:18"), "{}", lines[2]);
+    app.handle(key(KeyCode::Esc));
+    assert!(app.history.is_none());
+
+    let mut app = workspace(120, 40, 0);
+    open_history_on(&mut app);
+    assert_eq!(hview(&app).scope, Some(("a".to_string(), "Alpha".to_string())));
+    let s = screen(&app);
+    assert!(s.contains("History · Alpha · 2 of 4") && !s.contains("Beta") && !s.contains("DROP TABLE"), "{s}");
+    assert!(!s.contains('▦') && !s.contains('│'), "the workspace must not show through the overlay:\n{s}");
+    // the buttons are clickable and the top-bar button opens it too
+    app.handle(key(KeyCode::Esc));
+    let g = geo_of(&app);
+    let b = top_buttons(g.top, ws(&app).safe_label()).into_iter().find(|b| b.id == TopBtn::History).expect("a History button");
+    let (x, y) = center(b.rect);
+    assert!(matches!(app.handle(down(x, y)).as_slice(), [Action::LoadHistory { .. }]));
+    let hb = super::history::hist_buttons(super::history::hist_geo(app.size).bar, true);
+    let close = hb.iter().find(|b| b.id == super::history::HBtn::Close).unwrap();
+    app.handle(down(close.rect.x + 1, close.rect.y));
+    assert!(app.history.is_none());
+    // the connections bar has its buttons
+    let mut app = new_app(120, 30);
+    let g = conn_geo(app.size);
+    let b = conn_buttons(g.bar).into_iter().find(|b| b.id == CBtn::History).expect("a History button on a wide bar");
+    assert!(matches!(app.handle(down(b.rect.x + 2, b.rect.y)).as_slice(), [Action::LoadHistory { .. }]));
+}
+
+#[test]
+fn the_history_draws_at_every_size_and_shows_a_failed_read() {
+    for (w, h) in [(120, 40), (60, 20), (40, 12)] {
+        let mut app = new_app(w, h);
+        open_history_on(&mut app);
+        let s = screen(&app);
+        assert!(s.contains("SELECT"), "{w}x{h}\n{s}");
+        assert!(s.lines().last().unwrap().contains("[Close Esc]") || w < 60, "{w}x{h}\n{s}");
+        app.handle(ch('v'));
+        assert!(app.dialog.is_some());
+        let _ = screen(&app);
+    }
+    let mut app = new_app(100, 20);
+    app.handle(ch('H'));
+    assert!(screen(&app).contains("Loading…"));
+    app.on_msg(Msg::History { seq: hview(&app).seq, offset: 0, res: Err(err("history.json is unreadable")) });
+    let s = screen(&app);
+    assert!(s.contains("Could not read the history: history.json is unreadable"), "an error is shown, not an empty list:\n{s}");
+    // an answer for an overlay that was closed and reopened is dropped
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('H'));
+    let old = hview(&app).seq - 1;
+    app.on_msg(Msg::History { seq: old, offset: 0, res: Ok(some_history()) });
+    assert!(screen(&app).contains("Loading…"));
+}
+
+#[test]
+fn the_history_filters_by_sql_and_connection_name_and_all_toggles_in_a_workspace() {
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    app.handle(ch('/'));
+    type_text(&mut app, "BETA");
+    assert_eq!(hview(&app).visible().len(), 1);
+    app.handle(key(KeyCode::Enter));
+    assert!(!hview(&app).filtering && screen(&app).contains("History · all connections · 1 of 4"));
+    app.handle(ch('/'));
+    app.handle(key(KeyCode::Esc));
+    assert_eq!(hview(&app).visible().len(), 4);
+    app.handle(ch('/'));
+    type_text(&mut app, "customers");
+    assert_eq!(hview(&app).visible().len(), 2);
+    // keys are text while the filter has the focus
+    app.handle(ch('X'));
+    app.handle(ch('q'));
+    assert!(app.dialog.is_none() && app.history.is_some());
+    assert_eq!(hview(&app).filter.text(), "customersXq");
+    app.handle(Event::Paste("zz".into()));
+    assert_eq!(hview(&app).filter.text(), "customersXqzz");
+
+    // `a` toggles between this connection and all of them; on the connections screen it is a note
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('a'));
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Already listing every connection")));
+    let mut app = workspace(120, 40, 0);
+    open_history_on(&mut app);
+    assert_eq!(hview(&app).visible().len(), 2);
+    app.handle(ch('a'));
+    assert_eq!(hview(&app).visible().len(), 4);
+    app.handle(ch('a'));
+    assert_eq!(hview(&app).visible().len(), 2);
+    // movement and the wheel
+    app.handle(key(KeyCode::Down));
+    assert_eq!(hview(&app).sel, 1);
+    app.handle(key(KeyCode::Down));
+    assert_eq!(hview(&app).sel, 1, "stops at the last row");
+    app.handle(key(KeyCode::Home));
+    assert_eq!(hview(&app).sel, 0);
+}
+
+#[test]
+fn v_shows_the_whole_sql_c_copies_it_and_enter_opens_a_sql_tab_without_running() {
+    let mut app = workspace(120, 40, 0);
+    open_history_on(&mut app);
+    app.handle(ch('v'));
+    let v = value_dlg(&app);
+    assert!(v.read_only() && v.text() == "SELECT * FROM customers" && v.title.starts_with("History · Alpha · 2023-11-14"), "{:?}", v.title);
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none() && app.history.is_some(), "closing the box gives the list back");
+    assert_eq!(copied(&app.handle(ch('c'))), Some("SELECT * FROM customers"));
+    // Enter: a new SQL tab with that text, nothing is sent, the overlay is closed
+    app.handle(key(KeyCode::Down));
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(a.is_empty(), "{a:?}");
+    assert!(app.history.is_none());
+    assert_eq!(sql_tab(&app).text(), "\n  UPDATE customers SET city = 'x'");
+    assert!(!sql_tab(&app).running);
+    assert_eq!(ws(&app).tabs.len(), 2);
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Opened in a new SQL tab")));
+    // an empty list has nothing to open
+    let mut app = workspace(120, 40, 0);
+    app.handle(ch('H'));
+    app.on_msg(history_msg(&app, vec![]));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No statement selected")));
+}
+
+#[test]
+fn enter_on_the_connections_screen_connects_first_and_then_opens_the_tab() {
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Connect(id)] if id == "a"), "{a:?}");
+    assert!(app.history.is_none() && app.busy.is_some());
+    app.on_msg(Msg::Opened(Ok(opened(0))));
+    assert_eq!(app.screen, Screen::Workspace);
+    assert_eq!(sql_tab(&app).text(), "SELECT * FROM customers");
+    assert!(app.pending_sql.is_none());
+    // a connection that no longer exists is not opened
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    app.handle(key(KeyCode::End));
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(a.is_empty() && app.history.is_some(), "{a:?}");
+    assert!(app.status.as_ref().is_some_and(|(m, w)| *w && m.contains("no longer exists")), "{:?}", app.status);
+    // a failed connect forgets the SQL
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(Msg::Opened(Err(err("refused"))));
+    assert!(app.pending_sql.is_none() && app.ws.is_none());
+}
+
+#[test]
+fn x_asks_and_only_y_or_a_click_clears_the_history() {
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    let a = app.handle(ch('X'));
+    assert!(!is_clear(&a), "X alone clears nothing: {a:?}");
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { lines, then: Then::ClearHistory, .. }) if lines[0] == "Delete all 4 history entries? This cannot be undone."), "{:?}", app.dialog);
+    // Enter is not yes, nor are other keys; Esc and n cancel
+    for k in [key(KeyCode::Enter), ch(' '), ch('x'), ch('X')] {
+        assert!(!is_clear(&app.handle(k)));
+        assert!(app.dialog.is_some());
+    }
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none() && app.history.is_some());
+    app.handle(ch('X'));
+    app.handle(ch('n'));
+    assert!(app.dialog.is_none());
+    // y confirms
+    app.handle(ch('X'));
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::ClearHistory]), "{a:?}");
+    app.on_msg(Msg::HistoryCleared(Ok(())));
+    assert!(hview(&app).entries.is_empty());
+    assert!(screen(&app).contains("Nothing recorded yet"));
+    // a click on the button confirms too; an empty list does not ask
+    let mut app = new_app(120, 40);
+    open_history_on(&mut app);
+    app.handle(ch('X'));
+    let b = dialog_geo(app.size, app.dialog.as_ref().unwrap()).buttons[0].rect;
+    let a = app.handle(down(b.x + 1, b.y));
+    assert!(matches!(a.as_slice(), [Action::ClearHistory]), "{a:?}");
+    app.on_msg(Msg::HistoryCleared(Err(err("disk full"))));
+    assert!(app.status.as_ref().is_some_and(|(m, w)| *w && m.contains("disk full")));
+    assert!(!hview(&app).entries.is_empty(), "a failed clear keeps the list");
+    let mut app = new_app(120, 40);
+    app.handle(ch('H'));
+    app.on_msg(history_msg(&app, vec![]));
+    app.handle(ch('X'));
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn h_y_and_the_other_new_letters_are_text_inside_every_field() {
+    // the connection form, the search line, the filter, the cell editor and the SQL editor
+    let mut app = new_app(120, 40);
+    app.handle(ch('n'));
+    app.handle(key(KeyCode::Down));
+    for c in ['H', 'y', 'Y', 'g', 'D', 'X'] {
+        assert!(app.handle(ch(c)).is_empty());
+    }
+    assert_eq!(app.form.as_ref().unwrap().name.text(), "HyYgDX");
+    assert!(app.history.is_none() && app.groups.is_none());
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('/'));
+    for c in ['H', 'g', 'D'] {
+        app.handle(ch(c));
+    }
+    assert_eq!(app.list.search.text(), "HgD");
+    assert!(app.history.is_none() && app.groups.is_none());
+
+    let mut app = workspace(120, 40, 0);
+    app.handle(ch('f'));
+    for c in ['H', 'y', 'Y'] {
+        assert!(app.handle(ch(c)).is_empty());
+    }
+    assert_eq!(data(&app).filter_edit.as_ref().unwrap().text(), "HyY");
+    assert!(app.history.is_none());
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('H'));
+    app.handle(ch('y'));
+    app.handle(ch('Y'));
+    assert!(data(&app).editor.as_ref().unwrap().le.text().ends_with("HyY"));
+    assert!(app.history.is_none());
+    app.handle(key(KeyCode::Esc));
+
+    let mut app = sql_workspace(120, 40, 0);
+    for c in ['H', 'y', 'Y'] {
+        assert!(app.handle(ch(c)).is_empty());
+    }
+    assert_eq!(sql_tab(&app).text(), "HyY");
+    assert!(app.history.is_none());
+    // a page that is still loading buffers them for the edit that waits
+    let mut app = workspace(120, 40, 0);
+    app.handle(ch('r'));
+    app.handle(key(KeyCode::Enter));
+    for c in ['H', 'y', 'Y'] {
+        assert!(app.handle(ch(c)).is_empty());
+    }
+    assert!(app.history.is_none());
+}
+
+#[test]
+fn the_new_keys_keep_their_old_meanings_where_they_overlap() {
+    // y on the connections screen is still sync, Ctrl+Y in a workspace too; in a dialog y is yes
+    let mut app = new_app(120, 40);
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::SyncTables { .. }]));
+    let mut app = workspace(120, 40, 0);
+    assert!(matches!(app.handle(ctrl('y')).as_slice(), [Action::SyncTables { .. }]));
+    let mut app = workspace(120, 40, 0);
+    app.handle(ch('-'));
+    app.handle(ctrl('s'));
+    assert!(app.dialog.is_none() || matches!(app.dialog, Some(Dialog::Review { .. }) | Some(Dialog::Message { .. })));
+    let mut app = new_app(120, 40);
+    app.handle(ch('d'));
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { then: Then::DeleteConn(_), .. })));
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::DeleteConnection(_)]));
+}
+
+#[tokio::test]
+async fn history_is_recorded_listed_reopened_and_cleared_through_core() {
+    let dir = temp_dir();
+    let st = Store::new(dir.clone()).unwrap();
+    crate::core::seed_demo(&st).await.unwrap();
+    let core = Core::new(st);
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    for a in app.handle(key(KeyCode::Enter)) {
+        run(&core, &mut app, a).await;
+    }
+    assert_eq!(app.screen, Screen::Workspace);
+    // two queries, one of which fails
+    for sql in ["SELECT name FROM customers", "SELECT nope FROM customers"] {
+        app.handle(key(KeyCode::Esc));
+        app.handle(ch('n'));
+        type_text(&mut app, sql);
+        for a in app.handle(key(KeyCode::F(5))) {
+            for a in run(&core, &mut app, a).await {
+                run(&core, &mut app, a).await;
+            }
+        }
+    }
+    // the overlay, from the workspace (H is a letter in the editor, so leave it first)
+    app.handle(key(KeyCode::Esc));
+    let acts = app.handle(ch('H'));
+    for a in acts {
+        run(&core, &mut app, a).await;
+    }
+    let sqls: Vec<_> = hview(&app).entries.iter().map(|e| (e.sql.as_str(), e.ok)).collect();
+    assert_eq!(sqls, [("SELECT nope FROM customers", false), ("SELECT name FROM customers", true)]);
+    let s = screen(&app);
+    assert!(s.contains("History · Sample") || s.contains("History · "), "{s}");
+    assert!(s.contains("✗") && s.contains("✓"), "{s}");
+    // filter, then open the older one in a new SQL tab
+    app.handle(ch('/'));
+    type_text(&mut app, "name from");
+    assert_eq!(hview(&app).visible().len(), 1);
+    app.handle(key(KeyCode::Enter));
+    app.handle(key(KeyCode::Enter));
+    assert!(app.history.is_none());
+    assert_eq!(sql_tab(&app).text(), "SELECT name FROM customers");
+    assert!(!sql_tab(&app).ran);
+    // clear: X asks, y clears for real
+    app.handle(key(KeyCode::Esc));
+    for a in app.handle(ch('H')) {
+        run(&core, &mut app, a).await;
+    }
+    assert!(app.handle(ch('X')).is_empty());
+    assert_eq!(core.history().await.unwrap()["history"].as_array().unwrap().len(), 2, "nothing is cleared before y");
+    for a in app.handle(ch('y')) {
+        run(&core, &mut app, a).await;
+    }
+    assert_eq!(core.history().await.unwrap()["history"].as_array().unwrap().len(), 0);
+    assert!(hview(&app).entries.is_empty());
+    assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("History cleared"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- groups
+
+fn menu_of(app: &App) -> &super::groups::GroupMenu {
+    app.groups.as_ref().expect("group menu open")
+}
+
+#[test]
+fn g_opens_the_group_menu_and_new_group_asks_for_a_name() {
+    let mut app = new_app(120, 40);
+    app.handle(ch('g'));
+    assert!(matches!(menu_of(&app), super::groups::GroupMenu::Menu { target: None, .. }));
+    let s = screen(&app);
+    assert!(s.contains("New group…") && s.contains("Rename group…") && s.contains("Delete group…") && s.contains("No group under the cursor"), "{s}");
+    app.handle(key(KeyCode::Enter));
+    assert!(screen(&app).contains("Name of the new group:"));
+    // an empty name and an existing name are refused in the box
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Enter a group name"));
+    type_text(&mut app, "Work");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("A group with that name already exists"));
+    for _ in 0..4 {
+        app.handle(key(KeyCode::Backspace));
+    }
+    // every letter, the menu's own n r d g included, is text here
+    type_text(&mut app, "  Home gnrd  ");
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Group { name, op: GroupOp::New }] if name == "Home gnrd"), "{a:?}");
+    assert!(app.groups.is_none());
+    // Esc leaves, the button works
+    app.handle(ch('g'));
+    app.handle(ch('n'));
+    let g = super::groups::group_geo(app.size, menu_of(&app));
+    let ok = g.buttons.iter().find(|b| b.id == super::groups::GBtn::Ok).unwrap();
+    type_text(&mut app, "Zed");
+    let a = app.handle(down(ok.rect.x + 1, ok.rect.y));
+    assert!(matches!(a.as_slice(), [Action::Group { name, op: GroupOp::New }] if name == "Zed"), "{a:?}");
+    app.handle(ch('g'));
+    app.handle(key(KeyCode::Esc));
+    assert!(app.groups.is_none());
+}
+
+#[test]
+fn rename_and_delete_use_the_group_under_the_cursor_or_ask_which() {
+    let mut app = new_app(120, 40);
+    // Beta is in Work
+    app.handle(key(KeyCode::Down));
+    app.handle(ch('g'));
+    assert!(matches!(menu_of(&app), super::groups::GroupMenu::Menu { target: Some(t), .. } if t == "Work"));
+    app.handle(ch('r'));
+    assert!(screen(&app).contains("New name for \"Work\":"));
+    // the box starts with the old name; unchanged is not an action, a taken name is refused
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(a.is_empty() && app.groups.is_none());
+    app.handle(ch('g'));
+    app.handle(ch('r'));
+    type_text(&mut app, "ing");
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Group { name, op: GroupOp::Rename(to) }] if name == "Work" && to == "Working"), "{a:?}");
+    // delete asks, and says what happens to the connections
+    app.handle(ch('g'));
+    app.handle(ch('d'));
+    assert!(app.groups.is_none());
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { lines, then: Then::DeleteGroup(g), .. }) if g == "Work" && lines[0].contains("2 connection(s) move to no group")), "{:?}", app.dialog);
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Group { name, op: GroupOp::Delete }] if name == "Work"), "{a:?}");
+
+    // an ungrouped connection under the cursor: pick the group from a list
+    let mut app = new_app(120, 40);
+    app.handle(ch('g'));
+    app.handle(ch('d'));
+    assert!(screen(&app).contains("Delete which group?") && screen(&app).contains("Work"));
+    app.handle(key(KeyCode::Enter));
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { then: Then::DeleteGroup(g), .. }) if g == "Work"));
+    // with no group at all
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    app.on_msg(list(vec![conn("a", "Alpha", "local", "")], &[]));
+    app.handle(ch('g'));
+    app.handle(ch('r'));
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("no groups yet")), "{:?}", app.status);
+    // a click on a menu row works, and so do both sizes
+    for (w, h) in [(60, 20), (40, 12)] {
+        let mut app = new_app(w, h);
+        app.handle(ch('g'));
+        let g = super::groups::group_geo(app.size, menu_of(&app));
+        app.handle(down(g.rows[0].x + 1, g.rows[0].y));
+        assert!(matches!(menu_of(&app), super::groups::GroupMenu::Name { .. }));
+        let _ = screen(&app);
+    }
+}
+
+#[test]
+fn a_group_header_folds_with_enter_the_arrows_or_a_click_and_the_selection_stays() {
+    let mut app = new_app(120, 40);
+    // rows: Alpha, header Work, Beta, Gamma. The header is a stop of its own.
+    app.handle(key(KeyCode::Down));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    assert!(app.list.selected().is_none());
+    assert!(screen(&app).contains("▸▾ Work") && !screen(&app).contains("▸  Alpha"));
+    // keys that act on a connection say what is selected
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(app.list.collapsed.contains("Work"), "Enter on the header folds it");
+    assert_eq!(app.list.order().len(), 1);
+    assert!(screen(&app).contains("▸ Work (2)") && !screen(&app).contains("Beta"), "{}", screen(&app));
+    assert!(app.handle(ch('d')).is_empty() && app.dialog.is_none(), "d on a header deletes nothing");
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Press g")), "{:?}", app.status);
+    app.handle(key(KeyCode::Enter));
+    assert!(app.list.collapsed.is_empty() && screen(&app).contains("Beta"));
+    // Down steps onto the first connection of the group; Up back to the header, then Alpha
+    app.handle(key(KeyCode::Down));
+    assert_eq!((app.list.hdr.clone(), app.list.selected().map(|c| c.conn.name.clone())), (None, Some("Beta".into())));
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.list.selected().unwrap().conn.name, "Alpha");
+    // Left folds from the header, Right opens it, and neither moves the cursor off it
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Left));
+    assert!(app.list.collapsed.contains("Work"));
+    app.handle(key(KeyCode::Left));
+    assert!(app.list.collapsed.contains("Work") && app.list.hdr.is_some());
+    app.handle(key(KeyCode::Right));
+    assert!(app.list.collapsed.is_empty());
+    app.handle(key(KeyCode::Right));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    app.handle(key(KeyCode::Down));
+    assert_eq!(app.list.selected().unwrap().conn.name, "Beta");
+    // Left on a connection goes up to its header
+    app.handle(key(KeyCode::Left));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    app.handle(key(KeyCode::Down));
+    // a click on the header folds; a selection inside the group moves to the header
+    let g = conn_geo(app.size);
+    app.handle_at(down(10, g.list.y + 1), Instant::now());
+    assert!(app.list.collapsed.contains("Work") && app.list.hdr.as_deref() == Some("Work"));
+    app.handle_at(down(10, g.list.y + 1), Instant::now() + Duration::from_secs(3));
+    assert!(app.list.collapsed.is_empty());
+    // folding another group keeps the connection that is selected
+    app.handle_at(down(10, g.list.y + 3), Instant::now() + Duration::from_secs(6));
+    assert_eq!((app.list.hdr.clone(), app.list.selected().unwrap().conn.name.clone()), (None, "Gamma".into()));
+    // a double click on a header is one fold, not two
+    let t = Instant::now() + Duration::from_secs(10);
+    app.handle_at(down(10, g.list.y + 1), t);
+    app.handle_at(down(10, g.list.y + 1), t + Duration::from_millis(100));
+    assert!(app.list.collapsed.contains("Work"));
+    // a search lists matches whatever is folded, and an empty group keeps its header
+    app.handle(ch('/'));
+    type_text(&mut app, "gamma");
+    assert_eq!(app.list.order().len(), 1);
+    app.handle(key(KeyCode::Esc));
+    app.on_msg(list(vec![conn("a", "Alpha", "local", "")], &["Empty one"]));
+    assert!(screen(&app).contains("▾ Empty one (empty)"), "{}", screen(&app));
+}
+
+#[test]
+fn group_answers_move_the_fold_state_and_ask_for_a_reload() {
+    let mut app = new_app(120, 40);
+    app.list.collapsed.insert("Work".into());
+    let a = app.on_msg(Msg::Grouped { name: "Work".into(), op: GroupOp::Rename("Job".into()), res: Ok(()) });
+    assert!(matches!(a.as_slice(), [Action::LoadConnections]));
+    assert!(app.list.collapsed.contains("Job") && !app.list.collapsed.contains("Work"));
+    app.on_msg(Msg::Grouped { name: "Fresh".into(), op: GroupOp::New, res: Ok(()) });
+    assert_eq!(app.list.hdr.as_deref(), Some("Fresh"));
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("created")));
+    app.on_msg(Msg::Grouped { name: "Fresh".into(), op: GroupOp::Delete, res: Ok(()) });
+    assert!(app.list.hdr.is_none());
+    let a = app.on_msg(Msg::Grouped { name: "x".into(), op: GroupOp::New, res: Err(err("store is locked")) });
+    assert!(a.is_empty() && app.status.as_ref().is_some_and(|(m, w)| *w && m.contains("store is locked")));
+}
+
+#[tokio::test]
+async fn groups_go_through_core_and_connections_move_to_no_group() {
+    let dir = temp_dir();
+    let core = Core::new(Store::new(dir.clone()).unwrap());
+    let mk = |name: &str, group: &str| Connection { name: name.into(), driver: "sqlite".into(), file: format!("/tmp/{name}.db"), group: group.into(), tag: "local".into(), ..Default::default() };
+    core.create_connection(mk("Alpha", "")).await.unwrap();
+    core.create_connection(mk("Beta", "Work")).await.unwrap();
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    let groups_of = |app: &App| -> Vec<(String, String)> { app.list.items.iter().map(|c| (c.conn.name.clone(), c.conn.group.clone())).collect() };
+    // new group: its header shows, empty
+    app.handle(ch('g'));
+    app.handle(ch('n'));
+    type_text(&mut app, "Play");
+    for a in app.handle(key(KeyCode::Enter)) {
+        for a in run(&core, &mut app, a).await {
+            run(&core, &mut app, a).await;
+        }
+    }
+    assert_eq!(app.list.groups, ["Work", "Play"]);
+    assert!(screen(&app).contains("▾ Play (empty)"), "{}", screen(&app));
+    // rename Work: Beta follows (the cursor is on the Play header, last; Up reaches Beta)
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.list.selected().unwrap().conn.name, "Beta");
+    app.handle(ch('g'));
+    app.handle(ch('r'));
+    for _ in 0..4 {
+        app.handle(key(KeyCode::Backspace));
+    }
+    type_text(&mut app, "Job");
+    for a in app.handle(key(KeyCode::Enter)) {
+        for a in run(&core, &mut app, a).await {
+            run(&core, &mut app, a).await;
+        }
+    }
+    assert_eq!(groups_of(&app), [("Alpha".to_string(), String::new()), ("Beta".to_string(), "Job".to_string())]);
+    assert!(screen(&app).contains("▾ Job") && !screen(&app).contains("▾ Work"));
+    // delete Job: Beta stays, with no group (the cursor is still on Beta)
+    app.handle(ch('g'));
+    app.handle(ch('d'));
+    for a in app.handle(ch('y')) {
+        for a in run(&core, &mut app, a).await {
+            run(&core, &mut app, a).await;
+        }
+    }
+    assert_eq!(groups_of(&app), [("Alpha".to_string(), String::new()), ("Beta".to_string(), String::new())]);
+    assert_eq!(app.list.groups, ["Play"]);
+    assert!(app.list.rows().iter().all(|r| !matches!(r, ListRow::Header(h) if h == "Job")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- duplicate
+
+#[test]
+fn d_upper_duplicates_without_the_password_and_opens_the_copy_form() {
+    let mut app = new_app(120, 40);
+    let a = app.handle(ch('D'));
+    let Some(Action::Duplicate { conn: copy }) = a.first() else { panic!("{a:?}") };
+    assert_eq!((copy.name.as_str(), copy.id.as_str(), copy.password.as_str(), copy.file.as_str()), ("Alpha copy", "", "", "/tmp/Alpha.db"));
+    // a list item that somehow carries a password (the list never should) is not copied either
+    let mut leaky = conn("a", "Leaky", "local", "");
+    leaky["driver"] = json!("postgres");
+    leaky["password"] = json!("leak");
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    app.on_msg(list(vec![leaky], &[]));
+    assert_eq!(app.list.items[0].conn.password, "leak", "the fixture does carry one");
+    let a = app.handle(ch('D'));
+    assert!(matches!(a.as_slice(), [Action::Duplicate { conn }] if conn.password.is_empty()), "{a:?}");
+    // a taken name counts up
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    app.on_msg(list(vec![conn("a", "Alpha", "local", ""), conn("b", "Alpha copy", "local", "")], &[]));
+    let a = app.handle(ch('D'));
+    assert!(matches!(a.as_slice(), [Action::Duplicate { conn }] if conn.name == "Alpha copy 2"), "{a:?}");
+    // the answer opens the edit form with a note; a header selects nothing
+    let mut item = conn("n", "Alpha copy 2", "production", "Work");
+    item["driver"] = json!("postgres");
+    item["host"] = json!("db.example");
+    let item: ConnItem = serde_json::from_value(item).unwrap();
+    let a = app.on_msg(Msg::Duplicated(Ok(item)));
+    assert!(matches!(a.as_slice(), [Action::LoadConnections]));
+    let f = app.form.as_ref().expect("the edit form");
+    assert_eq!((f.id.as_deref(), f.name.text().as_str(), f.host.text().as_str()), (Some("n"), "Alpha copy 2", "db.example"));
+    assert!(!f.has_pw && f.message.as_ref().is_some_and(|(m, _)| m == "Copied without the password — type it to save it"), "{:?}", f.message);
+    assert!(screen(&app).contains("Copied without the password"));
+    let mut app = new_app(120, 40);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Left));
+    assert!(app.handle(ch('D')).is_empty());
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No connection selected")));
+    let a = app.on_msg(Msg::Duplicated(Err(err("duplicate"))));
+    assert!(a.is_empty() && app.status.as_ref().is_some_and(|(m, w)| *w && m.contains("duplicate")));
+}
+
+#[tokio::test]
+async fn duplicating_through_core_never_copies_the_password() {
+    let dir = temp_dir();
+    let core = Core::new(Store::new(dir.clone()).unwrap());
+    let original = Connection { name: "Prod".into(), driver: "postgres".into(), host: "db.example".into(), port: Some(5432), user: "me".into(), password: "s3cret".into(), database: "shop".into(), tag: "production".into(), group: "Work".into(), safe_mode: 2, ssl: true, ..Default::default() };
+    core.create_connection(original).await.unwrap();
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    assert!(app.list.items[0].has_password);
+    app.handle(key(KeyCode::Down)); // the group header is not selectable: Prod is already selected
+    for round in ["Prod copy", "Prod copy 2"] {
+        app.form = None;
+        for a in app.handle(ch('D')) {
+            for a in run(&core, &mut app, a).await {
+                run(&core, &mut app, a).await;
+            }
+        }
+        let f = app.form.as_ref().expect("form");
+        assert_eq!(f.name.text(), round);
+        assert!(!f.has_pw && f.password.text().is_empty());
+        // every other field came across
+        let c = f.to_connection().unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.user.as_str(), c.database.as_str(), c.tag.as_str(), c.group.as_str(), c.safe_mode, c.ssl), ("db.example", Some(5432), "me", "shop", "production", "Work", 2, true));
+    }
+    let names: Vec<(String, bool)> = app.list.items.iter().map(|c| (c.conn.name.clone(), c.has_password)).collect();
+    assert_eq!(names, [("Prod".to_string(), true), ("Prod copy".to_string(), false), ("Prod copy 2".to_string(), false)]);
+    // and on disk: the copies hold an empty password, the original still has its own
+    let saved = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+    assert_eq!(saved.matches("s3cret").count(), 1, "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- copy
+
+#[test]
+fn y_copies_the_cell_and_big_y_the_row_as_tsv_in_a_data_grid() {
+    let mut app = workspace(120, 40, 0);
+    assert_eq!(copied(&app.handle(ch('y'))), Some("1"));
+    app.handle(key(KeyCode::Right));
+    assert_eq!(copied(&app.handle(ch('y'))), Some("Aiko"));
+    assert_eq!(copied(&app.handle(ch('Y'))), Some("1\tAiko\tOsaka"));
+    // NULL is empty; a pending edit is what shows, not what is stored
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Right));
+    assert_eq!(copied(&app.handle(ch('y'))), Some(""));
+    assert_eq!(copied(&app.handle(ch('Y'))), Some("2\tSomchai\t"));
+    edit_cell(&mut app, 2, 1, "Mi\tna\nx");
+    app.handle(key(KeyCode::Down));
+    assert_eq!(copied(&app.handle(ch('Y'))), Some("3\tMi\\tna\\nx\tSeoul"));
+    // nothing to copy on an empty grid
+    let mut app = workspace(120, 40, 0);
+    app.on_msg(page_msg(&app, 1, serde_json::from_value(json!({ "columns": [ { "name": "id", "data_type": "INTEGER" } ], "rows": [], "total": 0, "page": 0, "page_size": 300, "sql": "" })).unwrap()));
+    assert!(app.handle(ch('y')).is_empty());
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Nothing to copy")));
+    // a cell over the 1 MB limit is refused with a note
+    let mut app = workspace(120, 40, 0);
+    let big = "x".repeat(1024 * 1024 + 1);
+    let mut p = customers_page();
+    p.rows[0][1] = Some(big);
+    app.on_msg(page_msg(&app, 1, p));
+    app.handle(key(KeyCode::Right));
+    assert!(app.handle(ch('y')).is_empty());
+    assert!(app.status.as_ref().is_some_and(|(m, w)| *w && m.contains("1 MB")), "{:?}", app.status);
+}
+
+#[test]
+fn y_and_big_y_copy_from_a_sql_result_only_while_the_results_have_the_focus() {
+    let mut app = sql_results_app();
+    // the editor has the focus: they are letters
+    assert!(app.handle(ch('y')).is_empty());
+    assert!(sql_tab(&app).text().ends_with("y"));
+    app.handle(key(KeyCode::Tab));
+    assert_eq!(copied(&app.handle(ch('y'))), Some("1"));
+    assert_eq!(copied(&app.handle(ch('Y'))), Some(format!("1\t{}", lorem(300)).as_str()));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Right));
+    assert_eq!(copied(&app.handle(ch('Y'))), Some("2\t"));
+    // no result yet: a note, no action
+    let mut app = sql_workspace(120, 40, 0);
+    app.handle(key(KeyCode::Tab));
+    assert!(app.handle(ch('y')).is_empty());
+}
+
+#[test]
+fn y_in_the_tables_pane_copies_the_table_name_qualified_only_on_postgres() {
+    let mut app = workspace(120, 40, 0);
+    app.handle(key(KeyCode::Tab));
+    assert_eq!(copied(&app.handle(ch('y'))), Some("customers"));
+    app.handle(key(KeyCode::Down));
+    assert_eq!(copied(&app.handle(ch('y'))), Some("orders"));
+    assert!(app.handle(ch('Y')).is_empty());
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("grid")));
+    let t = |schema: &str| TableEntry { schema: schema.into(), name: "items".into(), kind: "table".into() };
+    assert_eq!(table_name(&t("audit"), "postgres"), "audit.items");
+    assert_eq!(table_name(&t("public"), "postgres"), "items");
+    assert_eq!(table_name(&t(""), "postgres"), "items");
+    assert_eq!(table_name(&t("main"), "sqlite"), "items");
+    assert_eq!(table_name(&t("shop"), "mysql"), "items");
+    // in the workspace of a Postgres connection
+    let mut app = new_app(120, 40);
+    let mut o = opened(0);
+    o.connection.conn.driver = "postgres".into();
+    o.tables = serde_json::from_value(json!([ { "schema": "public", "name": "a", "kind": "table" }, { "schema": "audit", "name": "log", "kind": "table" } ])).unwrap();
+    app.on_msg(Msg::Opened(Ok(o)));
+    assert_eq!(copied(&app.handle(ch('y'))), Some("a"));
+    app.handle(key(KeyCode::Down));
+    assert_eq!(copied(&app.handle(ch('y'))), Some("audit.log"));
+}
+
+#[test]
+fn the_value_box_has_a_copy_button() {
+    let mut app = workspace(120, 40, 0);
+    app.handle(key(KeyCode::Right));
+    app.handle(ch('v'));
+    let b = dialog_geo(app.size, app.dialog.as_ref().unwrap()).buttons.into_iter().find(|b| b.id == DlgBtn::Copy).expect("a Copy button");
+    assert_eq!(b.text, "[Copy]");
+    let (x, y) = center(b.rect);
+    assert_eq!(copied(&app.handle(down(x, y))), Some("Aiko"));
+    assert!(app.dialog.is_some(), "the box stays open");
+    // the text as it stands, edits included
+    app.handle(ch('!'));
+    assert_eq!(copied(&app.handle(down(x, y))), Some("!Aiko"));
+    // read-only boxes (a result cell, a history entry) have it too; at the smallest size as well
+    let mut app = sql_results_app_sized(40, 12);
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Right));
+    app.handle(ch('v'));
+    let b = dialog_geo(app.size, app.dialog.as_ref().unwrap()).buttons.into_iter().find(|b| b.id == DlgBtn::Copy).expect("a Copy button at 40x12");
+    let (x, y) = center(b.rect);
+    assert_eq!(copied(&app.handle(down(x, y))).map(str::len), Some(300));
+    // while a question is open there is only yes and no
+    let mut app = workspace(120, 40, 0);
+    app.handle(ch('v'));
+    app.handle(ch('!'));
+    app.handle(key(KeyCode::Esc));
+    assert!(dialog_geo(app.size, app.dialog.as_ref().unwrap()).buttons.iter().all(|b| b.id != DlgBtn::Copy));
+}
+
+#[test]
+fn y_is_text_inside_a_data_cell_editor_and_does_not_copy() {
+    let mut app = workspace(120, 40, 0);
+    app.handle(key(KeyCode::Right));
+    app.handle(key(KeyCode::Enter));
+    assert!(app.handle(ch('y')).is_empty() && app.handle(ch('Y')).is_empty());
+    assert!(data(&app).editor.as_ref().unwrap().le.text().ends_with("yY"));
+    // and a copy is not offered while the SQL editor or the filter line is typing
+    let mut app = workspace(120, 40, 0);
+    app.handle(ch('f'));
+    assert!(app.handle(ch('y')).is_empty());
+    assert_eq!(data(&app).filter_edit.as_ref().unwrap().text(), "y");
+}
+
+#[test]
+fn the_answer_of_a_copy_goes_to_the_status_line() {
+    let mut app = new_app(120, 40);
+    app.on_msg(Msg::Copied { res: Ok(super::clip::Copied { chars: 5, ..Default::default() }) });
+    assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Copied 5 characters"));
+    app.on_msg(Msg::Copied { res: Ok(super::clip::Copied { chars: 1, ..Default::default() }) });
+    assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Copied 1 character"));
+    // an OSC 52 copy cannot claim success: the terminal may ignore it
+    app.on_msg(Msg::Copied { res: Ok(super::clip::Copied { chars: 5, osc52: None, via_osc52: true }) });
+    let m = app.status.as_ref().map(|s| s.0.clone()).unwrap();
+    assert!(m.starts_with("Sent to the terminal (OSC 52)") && m.contains("paste to check") && !m.contains("Copied"), "{m}");
+    app.on_msg(Msg::Copied { res: Err(err(super::clip::OSC52_TOO_BIG)) });
+    assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.1)), Some(("Too large for the terminal clipboard (over 750 KB)", true)));
+    app.on_msg(Msg::Copied { res: Err(err("no clipboard is available")) });
+    assert!(app.status.as_ref().is_some_and(|(m, w)| *w && m.contains("no clipboard")));
+}
+
+#[test]
+fn a_folded_group_is_reachable_from_above_and_below_with_every_movement_key() {
+    // rows: Alpha, header Work, Beta, Gamma, header Play (empty)
+    let mut app = new_app(120, 40);
+    app.on_msg(list(vec![conn("a", "Alpha", "local", ""), conn("b", "Beta", "production", "Work"), conn("c", "Gamma", "staging", "Work")], &["Work", "Play"]));
+    app.list.sel = 0;
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    assert!(app.list.collapsed.contains("Work"));
+    // rows now: Alpha, Work (folded), Play. From above, Down lands on it; Down again on Play
+    app.handle(key(KeyCode::Home));
+    assert_eq!(app.list.selected().unwrap().conn.name, "Alpha");
+    app.handle(key(KeyCode::Down));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    app.handle(key(KeyCode::Down));
+    assert_eq!(app.list.hdr.as_deref(), Some("Play"));
+    // from below, Up lands on it again; End and Home go to the first and last stop, whatever they are
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    app.handle(key(KeyCode::End));
+    assert_eq!((app.list.hdr.as_deref(), app.list.selected().is_none()), (Some("Play"), true));
+    app.handle(key(KeyCode::Home));
+    assert!(app.list.hdr.is_none(), "no stale header cursor after Home");
+    assert_eq!(app.list.selected().unwrap().conn.name, "Alpha");
+    // PgDn / PgUp move over headers too
+    app.handle(key(KeyCode::PageDown));
+    assert_eq!(app.list.hdr.as_deref(), Some("Play"));
+    app.handle(key(KeyCode::PageUp));
+    assert_eq!(app.list.selected().unwrap().conn.name, "Alpha");
+    // unfolding from its header brings the members back and Up/Down walk through them
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Right));
+    assert!(app.list.collapsed.is_empty());
+    for expect in ["Beta", "Gamma"] {
+        app.handle(key(KeyCode::Down));
+        assert_eq!(app.list.selected().unwrap().conn.name, expect);
+    }
+}
+
+#[test]
+fn a_list_with_every_connection_in_one_folded_group_is_still_navigable() {
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    app.on_msg(list(vec![conn("b", "Beta", "production", "Work"), conn("c", "Gamma", "staging", "Work")], &["Work"]));
+    // rows: header Work, Beta, Gamma; the cursor starts on Beta
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.list.hdr.as_deref(), Some("Work"));
+    app.handle(key(KeyCode::Enter));
+    assert!(app.list.collapsed.contains("Work") && app.list.order().is_empty());
+    assert!(screen(&app).contains("▸ Work (2)"), "{}", screen(&app));
+    for k in [KeyCode::Down, KeyCode::Up, KeyCode::Home, KeyCode::End, KeyCode::PageDown, KeyCode::PageUp] {
+        app.handle(key(k));
+        assert_eq!(app.list.hdr.as_deref(), Some("Work"), "{k:?}");
+    }
+    // nothing to connect, edit or delete on the header; the group menu still opens
+    assert!(app.handle(key(KeyCode::Enter)).is_empty() || app.list.collapsed.is_empty());
+    app.handle(key(KeyCode::Left));
+    assert!(app.handle(ch('e')).is_empty() && app.form.is_none());
+    assert!(app.handle(ch('d')).is_empty() && app.dialog.is_none());
+    assert!(app.handle(ch('D')).is_empty());
+    app.handle(ch('g'));
+    assert!(matches!(menu_of(&app), super::groups::GroupMenu::Menu { target: Some(t), .. } if t == "Work"));
+}
+
+#[test]
+fn history_is_refused_while_a_connect_runs_and_a_late_open_closes_it() {
+    let mut app = new_app(120, 40);
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Connect(_)]));
+    assert!(app.handle(ch('H')).is_empty() && app.history.is_none());
+    assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Connecting… open History when connected"));
+    let g = conn_geo(app.size);
+    let b = conn_buttons(g.bar).into_iter().find(|b| b.id == CBtn::History).unwrap();
+    assert!(app.handle(down(b.rect.x + 2, b.rect.y)).is_empty() && app.history.is_none());
+    // an overlay that is open when the answer arrives is closed with it
+    app.history = Some(super::history::HistoryView::new(None, 1));
+    app.on_msg(Msg::Opened(Ok(opened(0))));
+    assert!(app.history.is_none() && app.screen == Screen::Workspace);
+    // once connected, H works again from the workspace
+    assert!(matches!(app.handle(ch('H')).as_slice(), [Action::LoadHistory { .. }]));
+}
+
+#[test]
+fn the_history_button_gives_way_to_the_name_and_tag_of_the_connection() {
+    let mut shown = Vec::new();
+    for w in [50u16, 56, 76, 120] {
+        let mut app = new_app(w, 20);
+        let mut o = opened(2);
+        o.connection.conn.tag = "production".into();
+        app.on_msg(Msg::Opened(Ok(o)));
+        let row = render(&app)[0].clone();
+        let has = row.contains("[History H]");
+        // whenever the button is there the name and the tag are whole; without it they still are not cut by it
+        if has {
+            assert!(row.contains("Alpha") && row.contains("[production]"), "{w}: {row}");
+        }
+        assert_eq!(has, ws(&app).top_bar(geo_of(&app).top).iter().any(|b| b.id == TopBtn::History), "the click target matches what is drawn at {w}");
+        shown.push((w, has));
+    }
+    assert_eq!(shown, [(50, false), (56, false), (76, false), (120, true)], "{shown:?}");
+    // at 120 columns a name of 38 characters still fits beside the buttons, but not beside History too
+    let mut app = new_app(120, 20);
+    let mut o = opened(2);
+    o.connection.conn.name = "n".repeat(38);
+    o.connection.conn.tag = "local".into();
+    app.on_msg(Msg::Opened(Ok(o)));
+    let row = render(&app)[0].clone();
+    assert!(!row.contains("[History H]") && row.contains(&"n".repeat(38)) && row.contains("[local]"), "{row}");
+    // and H still opens it where the button is gone
+    let mut app = new_app(50, 20);
+    app.on_msg(Msg::Opened(Ok(opened(2))));
+    assert!(matches!(app.handle(ch('H')).as_slice(), [Action::LoadHistory { .. }]));
+}
+
+#[test]
+fn history_shows_the_current_connection_name_and_filters_on_it() {
+    let mut app = new_app(120, 40);
+    app.handle(ch('H'));
+    // "a" was called Old Alpha when the statement ran; "z" is gone
+    app.on_msg(history_msg(&app, vec![hentry("a", "Old Alpha", "SELECT 1", 1_700_000_000_000, true), hentry("z", "Gone DB", "SELECT 2", 1_699_999_000_000, true)]));
+    let s = screen(&app);
+    assert!(s.contains("Alpha") && !s.contains("Old Alpha") && s.contains("Gone DB (deleted)"), "{s}");
+    app.handle(ch('/'));
+    type_text(&mut app, "alpha");
+    assert_eq!(hview(&app).visible().len(), 1);
+    for _ in 0..5 {
+        app.handle(key(KeyCode::Backspace));
+    }
+    type_text(&mut app, "old");
+    assert_eq!(hview(&app).visible().len(), 0, "the stored name is not what is shown, so it does not match");
+    for _ in 0..3 {
+        app.handle(key(KeyCode::Backspace));
+    }
+    type_text(&mut app, "deleted");
+    assert_eq!(hview(&app).visible().len(), 1);
+    // the View box names it the same way
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('v'));
+    assert!(value_dlg(&app).title.contains("Gone DB (deleted)"), "{:?}", value_dlg(&app).title);
+}
+
+#[test]
+fn a_late_duplicate_never_replaces_an_open_form() {
+    let item = || -> ConnItem { serde_json::from_value(conn("n", "Alpha copy", "local", "")).unwrap() };
+    let mut app = new_app(120, 40);
+    app.handle(ch('n'));
+    app.handle(key(KeyCode::Down));
+    type_text(&mut app, "typing");
+    let a = app.on_msg(Msg::Duplicated(Ok(item())));
+    assert!(matches!(a.as_slice(), [Action::LoadConnections]));
+    let f = app.form.as_ref().unwrap();
+    assert!(f.id.is_none() && f.name.text() == "typing", "the form being typed in is kept");
+    assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Copied as \"Alpha copy\" — press e to edit it"));
+    // the same with an overlay open, and on a workspace
+    let mut app = new_app(120, 40);
+    app.handle(ch('H'));
+    app.on_msg(Msg::Duplicated(Ok(item())));
+    assert!(app.form.is_none() && app.history.is_some());
+    let mut app = workspace(120, 40, 0);
+    app.on_msg(Msg::Duplicated(Ok(item())));
+    assert!(app.form.is_none());
+    // with nothing open it still opens the form
+    let mut app = new_app(120, 40);
+    app.on_msg(Msg::Duplicated(Ok(item())));
+    assert!(app.form.as_ref().is_some_and(|f| f.id.as_deref() == Some("n")));
 }

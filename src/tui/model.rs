@@ -23,6 +23,12 @@ pub struct ConnList {
     pub groups: Vec<String>,
 }
 
+/// The saved statements, newest first, from `Core::history`.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct HistoryList {
+    pub history: Vec<crate::store::HistoryEntry>,
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct TableEntry {
     #[serde(default)]

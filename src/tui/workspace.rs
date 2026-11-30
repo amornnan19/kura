@@ -3,6 +3,7 @@
 //! a status line, a dialog to open); nothing here touches the database.
 
 use super::app::{Action, Dialog, Fx, Then, ValueDlg, ValueTarget};
+use super::clip;
 use super::wsfiles::FileEnv;
 use super::model::*;
 use super::widgets::*;
@@ -64,6 +65,7 @@ pub enum TopBtn {
     Backup,
     Restore,
     Sync,
+    History,
     Safe,
     Disconnect,
     Help,
@@ -154,7 +156,13 @@ pub fn sql_geo(c: Rect) -> SqlGeo {
     }
 }
 
+/// The top bar with every button that fits (the tests' view of it; the screen uses `Workspace::top_bar`).
+#[cfg(test)]
 pub fn top_buttons(top: Rect, safe_label: &str) -> Vec<Placed<TopBtn>> {
+    top_buttons_with(top, safe_label, true)
+}
+
+fn top_buttons_with(top: Rect, safe_label: &str, history: bool) -> Vec<Placed<TopBtn>> {
     let mut items = vec![(safe_label, TopBtn::Safe), ("Disconnect", TopBtn::Disconnect), ("?", TopBtn::Help)];
     // Backup and Restore only where the connection name still has room; Ctrl+B and Ctrl+L work anywhere.
     if top.width >= 76 {
@@ -163,6 +171,10 @@ pub fn top_buttons(top: Rect, safe_label: &str) -> Vec<Placed<TopBtn>> {
     // Sync only on a wider bar still; Ctrl+Y works anywhere.
     if top.width >= 88 {
         items.insert(2, ("Sync", TopBtn::Sync));
+    }
+    // History where the name keeps some room; `H` works anywhere outside a text field.
+    if history && top.width >= 50 {
+        items.splice(0..0, [("History H", TopBtn::History)]);
     }
     buttons_right(top.x, top.y, top.x + top.width, &items)
 }
@@ -845,6 +857,25 @@ impl DataTab {
         self.editor = Some(CellEditor { row: r, col: c, null, le });
     }
 
+    /// `y`: copy the value of the cursor cell as it shows now (NULL copies as nothing).
+    fn copy_cell(&self, fx: &mut Fx) {
+        let (r, c) = self.cur;
+        if r >= self.vrows() || c >= self.columns.len() {
+            return fx.note("Nothing to copy");
+        }
+        clip::request(self.cell(r, c).unwrap_or_default(), fx);
+    }
+
+    /// `Y`: copy the row of the cursor as tab-separated values.
+    fn copy_row(&self, fx: &mut Fx) {
+        let r = self.cur.0;
+        if r >= self.vrows() || self.columns.is_empty() {
+            return fx.note("Nothing to copy");
+        }
+        let cells: Vec<Option<String>> = (0..self.columns.len()).map(|c| self.cell(r, c)).collect();
+        clip::request(clip::tsv_row(cells.iter().map(|v| v.as_deref())), fx);
+    }
+
     /// Edit the cursor cell: inline, or in the value dialog when the value does not fit its column.
     fn start_edit(&mut self, fx: &mut Fx) {
         if let Some((r, c)) = self.editable_cell(false, fx) {
@@ -1051,6 +1082,32 @@ impl SqlTab {
         self.ta.lines().join("\n")
     }
 
+    /// Replace the editor's text, the cursor at its end.
+    fn set_text(&mut self, text: &str) {
+        let mut ta = TextArea::new(text.replace("\r\n", "\n").split('\n').map(str::to_string).collect());
+        ta.set_cursor_line_style(ratatui::style::Style::default());
+        ta.set_placeholder_text("SELECT * FROM ...");
+        ta.move_cursor(CursorMove::Bottom);
+        ta.move_cursor(CursorMove::End);
+        self.ta = ta;
+    }
+
+    /// `y`: copy the selected result cell (NULL copies as nothing).
+    fn copy_cell(&self, fx: &mut Fx) {
+        match self.results.get(self.active).and_then(|r| r.rows.get(self.cur.0)).and_then(|row| row.get(self.cur.1)) {
+            Some(v) => clip::request(v.clone().unwrap_or_default(), fx),
+            None => fx.note("Nothing to copy"),
+        }
+    }
+
+    /// `Y`: copy the row of the selected result cell as tab-separated values.
+    fn copy_row(&self, fx: &mut Fx) {
+        match self.results.get(self.active).and_then(|r| r.rows.get(self.cur.0)) {
+            Some(row) => clip::request(clip::tsv_row(row.iter().map(|v| v.as_deref())), fx),
+            None => fx.note("Nothing to copy"),
+        }
+    }
+
     /// The SQL to run: the selection if there is one, else the statement under the cursor.
     pub fn current_sql(&self) -> String {
         let lines = self.ta.lines();
@@ -1188,6 +1245,15 @@ impl SqlTab {
     }
 }
 
+/// The name of a table to paste into SQL: qualified with its schema on Postgres unless that is `public`.
+pub fn table_name(t: &TableEntry, driver: &str) -> String {
+    if driver == "postgres" && !t.schema.is_empty() && t.schema != "public" {
+        format!("{}.{}", t.schema, t.name)
+    } else {
+        t.name.clone()
+    }
+}
+
 /// The statement around char offset `pos`: quotes and comments are respected, `;` ends one.
 /// On the blank space after the last `;` it is the statement before.
 pub fn statement_at(sql: &str, pos: usize) -> String {
@@ -1297,6 +1363,19 @@ impl Workspace {
         self.tabs.iter().any(|t| t.pending() > 0)
     }
 
+    /// The buttons of the top bar. `[History H]` goes first when it would squeeze the connection's
+    /// name or tag: those stay whole, and `H` works anyway.
+    pub fn top_bar(&self, top: Rect) -> Vec<Placed<TopBtn>> {
+        let c = &self.conn.conn;
+        let with = top_buttons_with(top, self.safe_label(), true);
+        let room = with.first().map_or(top.width, |b| b.rect.x).saturating_sub(1) as usize;
+        if width(&c.name) + width(&format!("[{}]", c.tag)) + 3 <= room {
+            with
+        } else {
+            top_buttons_with(top, self.safe_label(), false)
+        }
+    }
+
     pub fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
@@ -1347,6 +1426,14 @@ impl Workspace {
         self.tabs.push(Tab::Sql(Box::new(t)));
         self.active = self.tabs.len() - 1;
         self.focus = Focus::Content;
+    }
+
+    /// A new SQL tab that already holds `sql` (from the history); it is not run.
+    pub fn new_sql_with(&mut self, sql: &str) {
+        self.new_sql();
+        if let Some(Tab::Sql(s)) = self.tabs.last_mut() {
+            s.set_text(sql);
+        }
     }
 
     fn close_tab(&mut self, i: usize, fx: &mut Fx) {
@@ -1633,6 +1720,10 @@ impl Workspace {
             KeyCode::Char('b') if c && !self.typing() => return self.backup_key(fx),
             KeyCode::Char('l') if c && !self.typing() => return self.restore_key(fx),
             KeyCode::Char('y') if c && !self.typing() => return fx.sync = true,
+            // Letters are text in a field: these three only act where no text field has the focus.
+            KeyCode::Char('H') if !c && !self.typing() => return fx.history = true,
+            KeyCode::Char('y') if !c && !self.typing() => return self.copy_key(false, fx),
+            KeyCode::Char('Y') if !c && !self.typing() => return self.copy_key(true, fx),
             KeyCode::Char('s') if c => return self.commit_key(&conn, fx),
             KeyCode::Char('z') if c => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
@@ -1675,6 +1766,32 @@ impl Workspace {
                     }
                 }
             }
+        }
+    }
+
+    /// `y` (the cell, or the table name in the tables pane) and `Y` (the whole row).
+    fn copy_key(&mut self, row: bool, fx: &mut Fx) {
+        match (self.focus, self.tabs.get(self.active)) {
+            (Focus::Tables, _) if row => fx.note("Y copies a grid row: move to a data grid first"),
+            (Focus::Tables, _) => match self.tables.get(self.tsel) {
+                Some(t) => clip::request(table_name(t, &self.conn.conn.driver), fx),
+                None => fx.note("No table to copy"),
+            },
+            (Focus::Content, Some(Tab::Data(d))) if d.view == TabView::Data => {
+                if row {
+                    d.copy_row(fx)
+                } else {
+                    d.copy_cell(fx)
+                }
+            }
+            (Focus::Content, Some(Tab::Sql(s))) if s.focus == SqlFocus::Results => {
+                if row {
+                    s.copy_row(fx)
+                } else {
+                    s.copy_cell(fx)
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1740,12 +1857,13 @@ impl Workspace {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if contains(g.top, x, y) {
-                    let placed = top_buttons(g.top, self.safe_label());
+                    let placed = self.top_bar(g.top);
                     match hit(&placed, x, y) {
                         Some(TopBtn::Safe) => self.open_safe(fx),
                         Some(TopBtn::Backup) => self.backup_key(fx),
                         Some(TopBtn::Restore) => self.restore_key(fx),
                         Some(TopBtn::Sync) => fx.sync = true,
+                        Some(TopBtn::History) => fx.history = true,
                         Some(TopBtn::Disconnect) => fx.disconnect = true,
                         Some(TopBtn::Help) => fx.help = true,
                         None => {}

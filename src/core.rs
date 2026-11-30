@@ -309,7 +309,6 @@ impl Core {
         Ok(json!({ "ok": true }))
     }
 
-    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn group_action(&self, name: &str, rename_to: Option<String>, delete: bool) -> CoreResult {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -544,14 +543,12 @@ impl Core {
 
     // ------------------------------------------------------------ history and demo
 
-    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn history(&self) -> CoreResult {
         let mut h = self.store.history()?;
         h.reverse();
         Ok(json!({ "history": h }))
     }
 
-    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn clear_history(&self) -> CoreResult {
         self.store.clear_history()?;
         Ok(json!({ "ok": true }))

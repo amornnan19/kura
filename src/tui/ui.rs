@@ -3,6 +3,8 @@
 
 use super::app::*;
 use super::filedlg::{FileDlg, Item, Tone};
+use super::groups::{choose_first, group_geo, GroupMenu, CHOICES};
+use super::history::{first_line, hist_buttons, hist_geo, time_label, HistState, HistoryView};
 use super::widgets::*;
 use super::workspace::*;
 use ratatui::layout::Rect;
@@ -99,6 +101,12 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(form) = &app.form {
         draw_form(f, app, form);
     }
+    if let Some(m) = &app.groups {
+        draw_groups(f, app, m);
+    }
+    if let Some(h) = &app.history {
+        draw_history(f, app, h);
+    }
     if let Some(d) = &app.dialog {
         draw_dialog(f, app, d);
     }
@@ -140,11 +148,26 @@ fn draw_connections(f: &mut Frame, app: &App) {
     for (i, row) in rows.iter().skip(l.scroll).take(g.list.height as usize).enumerate() {
         let y = g.list.y + i as u16;
         match row {
-            ListRow::Header(name) => put(f, 1, y, &format!("▾ {name}"), size.width.saturating_sub(2) as usize, Style::default().fg(LAVENDER).bg(BASE).add_modifier(Modifier::BOLD)),
+            ListRow::Header(name) => {
+                let on = l.hdr.as_deref() == Some(name.as_str());
+                let bg = if on { SURFACE1 } else { BASE };
+                fill(f, Rect::new(0, y, size.width, 1), Style::default().bg(bg));
+                if on {
+                    put(f, 0, y, "▸", 1, Style::default().fg(BLUE).bg(bg));
+                }
+                let n = l.items.iter().filter(|c| c.conn.group == *name).count();
+                let folded = l.collapsed.contains(name) && l.search.is_empty();
+                let text = match (folded, n) {
+                    (true, n) => format!("▸ {name} ({n})"),
+                    (false, 0) => format!("▾ {name} (empty)"),
+                    (false, _) => format!("▾ {name}"),
+                };
+                put(f, 1, y, &text, size.width.saturating_sub(2) as usize, Style::default().fg(LAVENDER).bg(bg).add_modifier(Modifier::BOLD));
+            }
             ListRow::Conn(p) => {
                 let it = &l.items[order[*p]];
                 let c = &it.conn;
-                let selected = *p == l.sel;
+                let selected = l.hdr.is_none() && *p == l.sel;
                 let bg = if selected { SURFACE1 } else { BASE };
                 fill(f, Rect::new(0, y, size.width, 1), Style::default().bg(bg));
                 let mark = if selected { "▸" } else { " " };
@@ -187,7 +210,7 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
     let c = &ws.conn.conn;
     // top bar
     fill(f, g.top, Style::default().bg(MANTLE));
-    let placed = top_buttons(g.top, ws.safe_label());
+    let placed = ws.top_bar(g.top);
     let name_room = placed.first().map_or(size.width, |p| p.rect.x).saturating_sub(1) as usize;
     let mut x = 1u16;
     put(f, x, 0, "● ", 2, Style::default().fg(GREEN).bg(MANTLE));
@@ -280,9 +303,10 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
 fn hints(ws: &Workspace, w: u16) -> String {
     let options: &[&str] = if ws.focus == Focus::Tables {
         &[
-            "Enter open · c new table · n SQL tab · ^T Safe Mode · d disconnect · ^O import · ^B backup · ^L restore · ^Y sync · ? help",
-            "Enter open · c new table · n SQL tab · ^T Safe Mode · d disconnect · ? help",
-            "Enter open · c new · n SQL · ? help",
+            "Enter open · y copy name · c new table · n SQL tab · H history · ^T Safe Mode · d disconnect · ^O import · ^B backup · ^L restore · ^Y sync · ? help",
+            "Enter open · y copy name · c new table · n SQL · H history · ^T Safe Mode · d disconnect · ? help",
+            "Enter open · c new table · n SQL tab · H history · d disconnect · ? help",
+            "Enter open · c new · n SQL · H history · ? help",
         ]
     } else {
         match ws.tab() {
@@ -294,8 +318,8 @@ fn hints(ws: &Workspace, w: u16) -> String {
                 "a add · t data · ? help",
             ],
             Some(Tab::Data(_)) => &[
-                "Enter edit · v value · + add · - del · u undo · o sort · f filter · [ ] page · t structure · m table · ^S commit · ^Z discard · ^X export · ? help",
-                "Enter edit · v value · o sort · t structure · ^S commit · ? help",
+                "Enter edit · v value · y copy cell · Y copy row · + add · - del · u undo · o sort · f filter · [ ] page · t structure · ^S commit · ^X export · H history · ? help",
+                "Enter edit · v value · y/Y copy · o sort · t structure · ^S commit · ? help",
                 "^S commit · ? help",
             ],
             // In the editor `?` is text, so the hint names F1, and Ctrl+W belongs to the editor.
@@ -305,8 +329,8 @@ fn hints(ws: &Workspace, w: u16) -> String {
                 "^R run · F1 help",
             ],
             Some(Tab::Sql(_)) => &[
-                "v view value · ^R/F5 run · ^G/F6 run all · Tab pane · Esc editor · ^T Safe Mode · ^W close · ? help",
-                "v value · ^R run · ^G all · Tab pane · ^T safe · ? help",
+                "v view value · y copy cell · Y copy row · ^R/F5 run · ^G/F6 run all · Tab pane · Esc editor · H history · ^W close · ? help",
+                "v value · y/Y copy · ^R run · Tab pane · H history · ? help",
                 "^R run · ? help",
             ],
             None => &["n new SQL tab · ? help"],
@@ -675,6 +699,120 @@ fn draw_file(f: &mut Frame, app: &App, d: &FileDlg) {
     draw_buttons(f, &v.buttons, button());
 }
 
+/// The history overlay: the whole screen, a title, the filter line, one row per statement.
+fn draw_history(f: &mut Frame, app: &App, h: &HistoryView) {
+    let size = app.size;
+    let g = hist_geo(size);
+    // Clear first: `fill` only restyles, and the screen behind must not show through.
+    f.render_widget(Clear, Rect::new(0, 0, size.width, size.height).intersection(f.area()));
+    fill(f, Rect::new(0, 0, size.width, size.height), base());
+    fill(f, g.title, Style::default().bg(MANTLE));
+    let vis = h.visible();
+    let scoped = !h.all && h.scope.is_some();
+    let what = match (&h.scope, scoped) {
+        (Some((_, name)), true) => name.clone(),
+        _ => "all connections".to_string(),
+    };
+    let count = if matches!(h.state, HistState::Ready) { format!(" · {} of {}", vis.len(), h.entries.len()) } else { String::new() };
+    put(f, 1, 0, &truncate(&format!("History · {what}{count}"), size.width.saturating_sub(2) as usize), size.width.saturating_sub(2) as usize, Style::default().fg(MAUVE).bg(MANTLE).add_modifier(Modifier::BOLD));
+    if let Some((msg, err)) = &app.status {
+        let w = width(msg).min(size.width.saturating_sub(24) as usize);
+        let text = truncate(msg, w);
+        put(f, size.width.saturating_sub(w as u16 + 1), 0, &text, w, Style::default().fg(if *err { RED } else { YELLOW }).bg(MANTLE));
+    }
+    put(f, 0, g.filter.y, "/", 1, Style::default().fg(BLUE).bg(BASE));
+    render_ta(f, &h.filter.ta, Rect::new(2, g.filter.y, size.width.saturating_sub(2), 1));
+    match &h.state {
+        HistState::Loading => put(f, 2, g.list.y + 1, "Loading…", 10, dim()),
+        HistState::Failed(e) => {
+            put(f, 2, g.list.y + 1, &one_line(&format!("Could not read the history: {e}")), size.width.saturating_sub(4) as usize, Style::default().fg(RED).bg(BASE));
+        }
+        HistState::Ready if vis.is_empty() => {
+            let msg = if !h.filter.is_empty() {
+                "No statement matches the filter."
+            } else if scoped {
+                "Nothing recorded for this connection yet. Press a to see every connection."
+            } else {
+                "Nothing recorded yet. Statements you run appear here."
+            };
+            put(f, 2, g.list.y + 1, msg, size.width.saturating_sub(4) as usize, dim());
+        }
+        HistState::Ready => {
+            let name_w = if scoped { 0 } else if size.width >= 100 { 24 } else if size.width >= 70 { 16 } else { 10 };
+            for (i, ei) in vis.iter().skip(h.scroll).take(g.list.height as usize).enumerate() {
+                let e = &h.entries[*ei];
+                let y = g.list.y + i as u16;
+                let selected = h.scroll + i == h.sel;
+                let bg = if selected { SURFACE1 } else { BASE };
+                fill(f, Rect::new(0, y, size.width, 1), Style::default().bg(bg));
+                put(f, 0, y, if selected { "▸" } else { " " }, 1, Style::default().fg(BLUE).bg(bg));
+                put(f, 1, y, &time_label(e.at_ms, h.offset), 16, Style::default().fg(SUBTEXT).bg(bg));
+                put(f, 18, y, if e.ok { "✓" } else { "✗" }, 1, Style::default().fg(if e.ok { GREEN } else { RED }).bg(bg));
+                let mut x = 20u16;
+                if name_w > 0 {
+                    let gone = !h.is_live(e);
+                    put(f, x, y, &fit(&h.shown_name(e), name_w), name_w, Style::default().fg(if gone { OVERLAY } else { LAVENDER }).bg(bg));
+                    x += name_w as u16 + 1;
+                }
+                let room = size.width.saturating_sub(x + 1) as usize;
+                put(f, x, y, &fit(&first_line(&e.sql), room), room, Style::default().fg(TEXT).bg(bg));
+            }
+        }
+    }
+    fill(f, g.bar, Style::default().bg(BASE));
+    draw_buttons(f, &hist_buttons(g.bar, h.scope.is_some()), button());
+}
+
+fn draw_groups(f: &mut Frame, app: &App, m: &GroupMenu) {
+    let g = group_geo(app.size, m);
+    let hint_style = Style::default().fg(SUBTEXT).bg(MANTLE);
+    let text = Style::default().fg(TEXT).bg(MANTLE);
+    let w = g.line.width as usize;
+    match m {
+        GroupMenu::Menu { sel, target } => {
+            boxed(f, g.outer, "Groups", BLUE);
+            let line = match target {
+                Some(t) => format!("Group: {t}"),
+                None => "No group under the cursor".to_string(),
+            };
+            put(f, g.line.x, g.line.y, &truncate(&line, w), w, Style::default().fg(LAVENDER).bg(MANTLE).add_modifier(Modifier::BOLD));
+            for (i, (label, r)) in CHOICES.iter().zip(&g.rows).enumerate() {
+                let on = i == *sel;
+                let bg = if on { SURFACE1 } else { MANTLE };
+                fill(f, *r, Style::default().bg(bg));
+                put(f, r.x, r.y, &format!("{} {label}", if on { "▸" } else { " " }), r.width as usize, Style::default().fg(TEXT).bg(bg));
+            }
+            put(f, g.hint.x, g.hint.y, &truncate("Enter choose · n r d · Esc close", w), w, hint_style);
+        }
+        GroupMenu::Choose { pick, sel, groups } => {
+            boxed(f, g.outer, if matches!(pick, super::groups::Pick::Rename) { "Rename which group?" } else { "Delete which group?" }, BLUE);
+            let first = choose_first(*sel, g.rows.len());
+            for (r, name) in g.rows.iter().zip(groups.iter().skip(first)) {
+                let on = groups.get(*sel) == Some(name);
+                let bg = if on { SURFACE1 } else { MANTLE };
+                fill(f, *r, Style::default().bg(bg));
+                put(f, r.x, r.y, &truncate(&format!("{} {name}", if on { "▸" } else { " " }), r.width as usize), r.width as usize, Style::default().fg(TEXT).bg(bg));
+            }
+            put(f, g.hint.x, g.hint.y, &truncate("Enter pick · Esc close", w), w, hint_style);
+        }
+        GroupMenu::Name { rename, edit, message } => {
+            boxed(f, g.outer, if rename.is_some() { "Rename group" } else { "New group" }, BLUE);
+            let prompt = match rename {
+                Some(old) => format!("New name for \"{old}\":"),
+                None => "Name of the new group:".to_string(),
+            };
+            put(f, g.line.x, g.line.y, &truncate(&prompt, w), w, text);
+            let field = Rect::new(g.line.x, g.line.y + 1, g.line.width, 1);
+            fill(f, field, Style::default().bg(SURFACE1));
+            render_ta(f, &edit.ta, field);
+            if let Some(msg) = message {
+                put(f, g.message.x, g.message.y, &truncate(msg, w), w, Style::default().fg(RED).bg(MANTLE));
+            }
+            draw_buttons(f, &g.buttons, button());
+        }
+    }
+}
+
 fn draw_dialog(f: &mut Frame, app: &App, d: &Dialog) {
     match d {
         Dialog::Review { .. } => return draw_review(f, app, d),
@@ -759,6 +897,9 @@ fn draw_form(f: &mut Frame, app: &App, form: &ConnForm) {
 pub const HELP: &[&str] = &[
     "Connections",
     "  ↑ ↓ move   Enter connect   / search   n new   e edit   d delete   q quit",
+    "  D  duplicate the connection (no password; its form opens)    H  query history",
+    "  g  groups: new, rename, delete (its connections move to no group)",
+    "  ← goes up to the group header; Enter or ← → on it folds or opens the group (a click does too)",
     "Workspace",
     "  Tab  next pane    F7 F8  previous/next tab    x  close tab    n  new SQL tab",
     "  s, F4 or Ctrl+T  Safe Mode    d or F3  disconnect    ?  this help (F1 in a text field)",
@@ -768,14 +909,14 @@ pub const HELP: &[&str] = &[
     "  v  view/edit the whole value in a box (Enter does it for long or multi-line values)",
     "  In the cell editor Ctrl+O (or click [⤢]) moves the text into that box; a long paste does too",
     "  In the box: Ctrl+S apply (Ctrl+S again on the table commits)  Ctrl+N NULL  Esc cancel",
-    "  +  add row    -  delete row    u  undo cell/row    o  sort by column",
+    "  y  copy the cell    Y  copy the row (tab-separated)    +  add row    -  delete row    u  undo    o  sort",
     "  f  filter (column op value && …)    [ ]  page    r  reload",
     "  Ctrl+S  commit    Ctrl+Z  discard (asks first)    t  structure    m  table menu (rename, empty, drop)",
     "Structure (t on a data tab; t again goes back)",
     "  ↑ ↓ pick a column    a  add    r  rename    Enter or e  change type, NULL, default    -  drop (asks)    R  reload",
     "  m  table menu: rename, empty (asks), drop (asks, closes the tab). Every change shows its SQL first;",
     "  Safe Mode still applies (level 1 asks, level 2 refuses). SQLite cannot change a column in place.",
-    "  Tables pane: c or +  new table (a column list)",
+    "  Tables pane: c or +  new table (a column list)    y  copy the table name",
     "Sync",
     "  Ctrl+Y or [Sync] (y on the connections screen)  copy tables to another saved connection:",
     "  pick the target and tables, Enter previews the SQL, Ctrl+S syncs. Safe Mode applies to the target.",
@@ -784,10 +925,17 @@ pub const HELP: &[&str] = &[
     "  In the SQL editor ^X cuts a selection, else exports; ^B moves the cursor (use the Backup button)",
     "SQL tab",
     "  F5 or Ctrl+R  run statement at cursor or selection    F6 or Ctrl+G  run all",
-    "  In the results (Tab): arrows select a cell    v  view the whole value (read-only)",
+    "  In the results (Tab): arrows select a cell    v  view the whole value (read-only)    y  copy cell    Y  copy row",
     "  In the editor and other text fields Ctrl+A/E/W/K/U edit the text",
     "  Safe Mode review: y or click Run runs it, Esc cancels, arrows scroll",
     "  Tab  editor / results / tables    Esc  leave the editor",
+    "History (H on the connections screen and in a workspace; H is text in a field)",
+    "  / filter    ↑ ↓ PgUp PgDn move    a  this connection / all (workspace)    v  the whole SQL    c  copy the SQL",
+    "  Enter  open in a new SQL tab (not run; from the connections screen it connects first)",
+    "  X  clear all history (asks; only y confirms)    Esc  close",
+    "Copy",
+    "  y and Y use pbcopy, wl-copy or xclip, else the terminal's OSC 52 (tmux needs set-clipboard on).",
+    "  The Value box has a [Copy] button. Nothing over 1 MB is copied.",
     "Mouse",
     "  click selects or opens    double-click edits a cell    click a header to sort",
     "  wheel scrolls    drag the divider between the panes",

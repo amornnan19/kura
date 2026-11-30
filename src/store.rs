@@ -217,7 +217,6 @@ impl Store {
 
     /// Query history. A file that does not parse is moved aside and history starts over;
     /// any other read error is returned and the file is left alone.
-    #[allow(dead_code)] // reached through Core::history, which the terminal UI does not call yet
     pub fn history(&self) -> anyhow::Result<Vec<HistoryEntry>> {
         let _guard = self.guard();
         self.history_locked()
@@ -265,7 +264,6 @@ impl Store {
         self.write_json("history.json", &all)
     }
 
-    #[allow(dead_code)] // reached through Core::history, which the terminal UI does not call yet
     pub fn clear_history(&self) -> anyhow::Result<()> {
         let _guard = self.write_guard()?;
         self.write_json("history.json", &Vec::<HistoryEntry>::new())

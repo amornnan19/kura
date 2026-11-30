@@ -2,18 +2,22 @@
 //! `Action`s the runner should perform; `App::on_msg` folds a finished action back in.
 //! Neither touches the terminal or the database, so both are tested with plain values.
 
+use super::clip::{self, Copied};
 use super::filedlg::{ExportSource, FileDlg, Format, BackupOpts, Out, ReadFor};
 use super::files::ImportReq;
+use super::groups::GroupMenu;
+use super::history::HistoryView;
 use super::model::*;
 use super::widgets::*;
 use super::workspace::Workspace;
 use super::wsfiles::{FileEnv, Loaded};
 use crate::core::CoreError;
-use crate::store::Connection;
+use crate::store::{Connection, HistoryEntry};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui_textarea::{Input, Key, TextArea, WrapMode};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +25,14 @@ use std::time::{Duration, Instant};
 pub const TAGS: [&str; 5] = ["local", "testing", "development", "staging", "production"];
 const DRIVERS: [&str; 3] = ["sqlite", "postgres", "mysql"];
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// What a group action does to the group `name`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupOp {
+    New,
+    Rename(String),
+    Delete,
+}
 
 /// Something the runner must do with `Core`.
 #[derive(Debug)]
@@ -57,6 +69,14 @@ pub enum Action {
     Columns { gen: u64, conn: String, tab: u64, seq: u64, entry: TableEntry },
     /// A structure change, or only its SQL (`preview`). `form` names the dialog waiting for it.
     Ddl { gen: u64, conn: String, req: Arc<DdlReq>, preview: bool, confirmed: bool, form: Option<u64> },
+    /// The saved statements; the answer carries `seq` so a closed overlay ignores it.
+    LoadHistory { seq: u64 },
+    ClearHistory,
+    /// Put the text on the clipboard.
+    Copy { text: String },
+    Group { name: String, op: GroupOp },
+    /// Save `conn` (a copy of another, with no id and no password) as a new connection.
+    Duplicate { conn: Connection },
 }
 
 impl Action {
@@ -108,6 +128,12 @@ pub enum Msg {
     Synced { token: u64, req: Arc<SyncReq>, step: SyncStep, res: Result<SyncOut, CoreError> },
     Columns { gen: u64, tab: u64, seq: u64, res: Result<Vec<StructCol>, CoreError> },
     Ddl { gen: u64, form: Option<u64>, req: Arc<DdlReq>, preview: bool, res: Result<DdlDone, CoreError> },
+    /// `offset` is local time minus UTC in seconds, read once with the list.
+    History { seq: u64, offset: i64, res: Result<Vec<HistoryEntry>, CoreError> },
+    HistoryCleared(Result<(), CoreError>),
+    Copied { res: Result<Copied, CoreError> },
+    Grouped { name: String, op: GroupOp, res: Result<(), CoreError> },
+    Duplicated(Result<ConnItem, CoreError>),
 }
 
 /// What a confirmation dialog does on "yes".
@@ -133,6 +159,9 @@ pub enum Then {
     DdlAsk(Arc<DdlReq>),
     /// Safe Mode level 1 asked about a sync: send it again, confirmed.
     Sync(Arc<SyncReq>),
+    /// Only `y` (or a click) clears the history: Enter is a key the user may be pressing for the list.
+    ClearHistory,
+    DeleteGroup(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +307,8 @@ pub enum DlgBtn {
     Null,
     /// Read the SQL without running it.
     Preview,
+    /// Copy the text of the value box.
+    Copy,
 }
 
 /// Side effects a screen asks for while handling one input.
@@ -293,6 +324,8 @@ pub struct Fx {
     pub disconnect: bool,
     /// Ctrl+Y or [Sync] on the workspace: sync from its connection.
     pub sync: bool,
+    /// `H` or [History] on the workspace: open the history overlay.
+    pub history: bool,
 }
 
 impl Fx {
@@ -313,6 +346,8 @@ pub enum CBtn {
     Edit,
     Delete,
     Sync,
+    Groups,
+    History,
     Quit,
 }
 
@@ -332,11 +367,22 @@ pub fn conn_geo(size: Rect) -> ConnGeo {
 }
 
 pub fn conn_buttons(bar: Rect) -> Vec<Placed<CBtn>> {
+    // Groups and History come last: a bar that is too narrow for them (60 columns) keeps the six
+    // that were always there whole, and `g` and `H` work all the same.
     buttons(
         bar.x + 1,
         bar.y,
         bar.x + bar.width,
-        &[("Connect", CBtn::Connect), ("New n", CBtn::New), ("Edit e", CBtn::Edit), ("Delete d", CBtn::Delete), ("Sync y", CBtn::Sync), ("Quit q", CBtn::Quit)],
+        &[
+            ("Connect", CBtn::Connect),
+            ("New n", CBtn::New),
+            ("Edit e", CBtn::Edit),
+            ("Delete d", CBtn::Delete),
+            ("Sync y", CBtn::Sync),
+            ("Quit q", CBtn::Quit),
+            ("Groups g", CBtn::Groups),
+            ("History H", CBtn::History),
+        ],
     )
 }
 
@@ -355,13 +401,17 @@ pub struct ConnScreen {
     pub search: LineEdit,
     pub searching: bool,
     pub loaded: bool,
+    /// Groups folded shut, for this session only.
+    pub collapsed: BTreeSet<String>,
+    /// The cursor is on the header of this group, not on a connection.
+    pub hdr: Option<String>,
 }
 
 impl ConnScreen {
     fn new() -> Self {
         let mut search = LineEdit::new("");
         search.ta.set_placeholder_text("press / to search by name, host, tag or group");
-        ConnScreen { items: Vec::new(), groups: Vec::new(), sel: 0, scroll: 0, search, searching: false, loaded: false }
+        ConnScreen { items: Vec::new(), groups: Vec::new(), sel: 0, scroll: 0, search, searching: false, loaded: false, collapsed: BTreeSet::new(), hdr: None }
     }
 
     fn matches(c: &ConnItem, q: &str) -> bool {
@@ -369,22 +419,13 @@ impl ConnScreen {
         [&c.name, &c.host, &c.file, &c.database, &c.tag, &c.group, &c.driver].iter().any(|f| f.to_lowercase().contains(q))
     }
 
-    /// Indexes into `items` in the order they are listed: ungrouped first, then by group.
+    /// Indexes into `items` of the connections shown, in the order they are listed: ungrouped
+    /// first, then by group, a folded group's connections left out.
     pub fn order(&self) -> Vec<usize> {
-        self.flat()
+        self.layout().1
     }
 
-    fn flat(&self) -> Vec<usize> {
-        let q = self.search.text().trim().to_lowercase();
-        let ok = |i: usize| q.is_empty() || Self::matches(&self.items[i], &q);
-        let mut out: Vec<usize> = (0..self.items.len()).filter(|i| ok(*i) && self.items[*i].conn.group.is_empty()).collect();
-        for g in self.group_names() {
-            out.extend((0..self.items.len()).filter(|i| ok(*i) && self.items[*i].conn.group == g));
-        }
-        out
-    }
-
-    fn group_names(&self) -> Vec<String> {
+    pub fn group_names(&self) -> Vec<String> {
         let mut names = self.groups.clone();
         for c in &self.items {
             if !c.conn.group.is_empty() && !names.contains(&c.conn.group) {
@@ -394,29 +435,101 @@ impl ConnScreen {
         names
     }
 
-    /// The listed rows: group headers and connections (positions in `flat()`).
-    pub fn rows(&self) -> Vec<ListRow> {
-        let flat = self.order();
-        let mut rows = Vec::new();
-        let mut last: Option<&str> = Some("");
-        for (p, i) in flat.iter().enumerate() {
-            let g = self.items[*i].conn.group.as_str();
-            if last != Some(g) {
-                rows.push(ListRow::Header(g.to_string()));
-                last = Some(g);
-            }
-            rows.push(ListRow::Conn(p));
+    /// The listed rows (group headers and connections, as positions in `order()`) with that order.
+    /// A group with no connection still has its header, so a new group shows; a search lists only
+    /// the groups with a match and ignores folding.
+    fn layout(&self) -> (Vec<ListRow>, Vec<usize>) {
+        let q = self.search.text().trim().to_lowercase();
+        let ok = |i: usize| q.is_empty() || Self::matches(&self.items[i], &q);
+        let (mut rows, mut order) = (Vec::new(), Vec::new());
+        for i in (0..self.items.len()).filter(|i| ok(*i) && self.items[*i].conn.group.is_empty()) {
+            rows.push(ListRow::Conn(order.len()));
+            order.push(i);
         }
-        rows
+        for g in self.group_names() {
+            let members: Vec<usize> = (0..self.items.len()).filter(|i| ok(*i) && self.items[*i].conn.group == g).collect();
+            if members.is_empty() && !q.is_empty() {
+                continue;
+            }
+            let folded = q.is_empty() && self.collapsed.contains(&g);
+            rows.push(ListRow::Header(g));
+            if !folded {
+                for i in members {
+                    rows.push(ListRow::Conn(order.len()));
+                    order.push(i);
+                }
+            }
+        }
+        (rows, order)
     }
 
+    /// The listed rows: group headers and connections (positions in `order()`).
+    pub fn rows(&self) -> Vec<ListRow> {
+        self.layout().0
+    }
+
+    /// The selected connection; None while the cursor is on a group header.
     pub fn selected(&self) -> Option<&ConnItem> {
+        if self.hdr.is_some() {
+            return None;
+        }
         self.order().get(self.sel).map(|i| &self.items[*i])
     }
 
-    /// Row index (in `rows()`) of the selected connection.
+    /// Row index (in `rows()`) of the cursor: the header it is on, or the selected connection.
     fn sel_row(&self) -> usize {
-        self.rows().iter().position(|r| *r == ListRow::Conn(self.sel)).unwrap_or(0)
+        let rows = self.rows();
+        let at = match &self.hdr {
+            Some(g) => rows.iter().position(|r| matches!(r, ListRow::Header(h) if h == g)),
+            None => rows.iter().position(|r| *r == ListRow::Conn(self.sel)),
+        };
+        at.unwrap_or(0)
+    }
+
+    /// Put the cursor on row `row` of `rows()`: a header, or a connection.
+    pub fn go_row(&mut self, row: usize) {
+        match self.rows().get(row).cloned() {
+            Some(ListRow::Conn(p)) => {
+                self.hdr = None;
+                self.sel = p;
+            }
+            Some(ListRow::Header(g)) => self.hdr = Some(g),
+            None => {}
+        }
+    }
+
+    /// Move the cursor `d` rows (headers count), stopping at the first and last.
+    pub fn move_rows(&mut self, d: isize) {
+        let n = self.rows().len();
+        if n > 0 {
+            self.go_row((self.sel_row() as isize + d).clamp(0, n as isize - 1) as usize);
+        }
+    }
+
+    /// Run `change`, which may add or remove rows, and keep the same connection selected.
+    fn keep_selected(&mut self, change: impl FnOnce(&mut Self)) {
+        let id = self.selected().map(|c| c.conn.id.clone());
+        change(self);
+        if let Some(pos) = id.and_then(|id| self.order().iter().position(|i| self.items[*i].conn.id == id)) {
+            self.sel = pos;
+        }
+    }
+
+    /// Fold a group shut, or open it again. A cursor inside a group that folds moves to its header.
+    pub fn toggle_group(&mut self, group: &str) {
+        if self.collapsed.contains(group) {
+            self.keep_selected(|s| {
+                s.collapsed.remove(group);
+            });
+            return;
+        }
+        let inside = self.hdr.as_deref() == Some(group) || self.selected().is_some_and(|c| c.conn.group == group);
+        self.keep_selected(|s| {
+            s.collapsed.insert(group.to_string());
+        });
+        if inside {
+            self.hdr = Some(group.to_string());
+        }
     }
 
     fn ensure_visible(&mut self, height: usize) {
@@ -531,7 +644,7 @@ impl ConnForm {
         }
     }
 
-    fn from_item(it: &ConnItem) -> Self {
+    pub(super) fn from_item(it: &ConnItem) -> Self {
         let c = &it.conn;
         let mut f = ConnForm::blank();
         f.id = Some(c.id.clone());
@@ -848,11 +961,11 @@ pub fn value_view(size: Rect, v: &ValueDlg) -> ValueView {
     let items: Vec<(&str, DlgBtn)> = if let Some(ask) = v.asking {
         vec![(if matches!(ask, ValueAsk::Quit(_) | ValueAsk::QuitJob(_)) { "Quit" } else { "Discard" }, DlgBtn::Yes), ("Keep editing", DlgBtn::No)]
     } else if v.read_only() {
-        vec![(if wide { "Close Esc" } else { "Close" }, DlgBtn::Ok)]
+        vec![(if wide { "Close Esc" } else { "Close" }, DlgBtn::Ok), ("Copy", DlgBtn::Copy)]
     } else if wide {
-        vec![("Apply ^S", DlgBtn::Yes), ("NULL ^N", DlgBtn::Null), ("Cancel Esc", DlgBtn::No)]
+        vec![("Apply ^S", DlgBtn::Yes), ("NULL ^N", DlgBtn::Null), ("Cancel Esc", DlgBtn::No), ("Copy", DlgBtn::Copy)]
     } else {
-        vec![("Apply", DlgBtn::Yes), ("NULL", DlgBtn::Null), ("Cancel", DlgBtn::No)]
+        vec![("Apply", DlgBtn::Yes), ("NULL", DlgBtn::Null), ("Cancel", DlgBtn::No), ("Copy", DlgBtn::Copy)]
     };
     ValueView { outer, text, footer, buttons: buttons(outer.x + 2, btn_y, outer.x + outer.width, &items) }
 }
@@ -877,6 +990,7 @@ enum ValueAct {
     Cancel,
     Discard,
     Resume,
+    Copy,
 }
 
 pub struct App {
@@ -895,6 +1009,12 @@ pub struct App {
     /// The sync that is reading or running, if one is. It lives here, not on the workspace,
     /// because a sync also starts from the connections screen.
     pub sync_job: Option<SyncJob>,
+    /// The query history overlay, when it is open.
+    pub history: Option<HistoryView>,
+    /// The group menu of the connections screen, when it is open.
+    pub groups: Option<GroupMenu>,
+    /// SQL from the history waiting for its connection to open: it goes into a new SQL tab.
+    pub pending_sql: Option<String>,
     last_click: Option<(Instant, u16, u16)>,
 }
 
@@ -915,7 +1035,7 @@ fn ctrl(k: &KeyEvent) -> bool {
 
 impl App {
     pub fn new(size: Rect) -> Self {
-        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, env: FileEnv::system(), sync_job: None, last_click: None }
+        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, env: FileEnv::system(), sync_job: None, history: None, groups: None, pending_sql: None, last_click: None }
     }
 
     /// Kura's data folder, where nothing is exported or backed up.
@@ -980,6 +1100,17 @@ impl App {
             let cur = f.current();
             if let Some(e) = f.edit(cur) {
                 e.paste(text);
+            }
+            return;
+        }
+        if self.groups.is_some() {
+            return self.group_paste(text);
+        }
+        if let Some(h) = self.history.as_mut() {
+            if h.filtering {
+                h.filter.paste(text);
+                h.sel = 0;
+                h.scroll = 0;
             }
             return;
         }
@@ -1062,10 +1193,19 @@ impl App {
             }
             actions.extend(sfx.actions);
         }
+        if fx.history {
+            actions.push(self.open_history());
+        }
         if fx.disconnect {
             self.disconnect(&mut actions);
         }
         self.list.search.set_focus(self.list.searching);
+        if let Some(h) = self.history.as_mut() {
+            h.filter.set_focus(h.filtering);
+        }
+        if let Some(super::groups::GroupMenu::Name { edit, .. }) = self.groups.as_mut() {
+            edit.set_focus(true);
+        }
         if let Some(f) = self.form.as_mut() {
             f.sync();
         }
@@ -1154,6 +1294,12 @@ impl App {
         if self.form.is_some() {
             return self.form_key(k, fx);
         }
+        if self.groups.is_some() {
+            return self.group_key(k, fx);
+        }
+        if self.history.is_some() {
+            return self.history_key(k, fx);
+        }
         match self.screen {
             Screen::Connections => self.conn_key(k, fx),
             Screen::Workspace => {
@@ -1186,7 +1332,7 @@ impl App {
             }
             Dialog::Confirm { then, .. } => match k.code {
                 // Leaving in the middle of a job: only `y` (or a click) agrees.
-                KeyCode::Enter if matches!(then, Then::QuitJob | Then::DisconnectJob) => {}
+                KeyCode::Enter if matches!(then, Then::QuitJob | Then::DisconnectJob | Then::ClearHistory) => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
                     self.dialog = None;
                     self.confirm(then, fx);
@@ -1316,6 +1462,7 @@ impl App {
                     (DlgBtn::Null, false) => ValueAct::Null,
                     (DlgBtn::Null, true) => ValueAct::Resume,
                     (DlgBtn::No, false) => ValueAct::Cancel,
+                    (DlgBtn::Copy, _) => ValueAct::Copy,
                     (DlgBtn::Ok | DlgBtn::Preview, _) => ValueAct::Discard,
                 });
             }
@@ -1347,6 +1494,10 @@ impl App {
             }
             Some(ValueAct::Resume) => {
                 v.asking = None;
+                false
+            }
+            Some(ValueAct::Copy) => {
+                clip::request(v.text(), fx);
                 false
             }
             _ => false,
@@ -1424,6 +1575,8 @@ impl App {
                 }
             }
             Then::DeleteConn(id) => fx.actions.push(Action::DeleteConnection(id)),
+            Then::ClearHistory => fx.actions.push(Action::ClearHistory),
+            Then::DeleteGroup(name) => fx.actions.push(Action::Group { name, op: GroupOp::Delete }),
             Then::Disconnect => {
                 let mut a = Vec::new();
                 self.force_disconnect(&mut a);
@@ -1459,22 +1612,47 @@ impl App {
             }
             return;
         }
-        let n = self.list.order().len();
-        let step = |sel: usize, d: isize| (sel as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+        let rows = self.list.rows().len();
+        // Group headers and connections are stops in the order they are drawn.
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') => self.list.sel = step(self.list.sel, -1),
-            KeyCode::Down | KeyCode::Char('j') => self.list.sel = step(self.list.sel, 1),
-            KeyCode::PageUp => self.list.sel = step(self.list.sel, -(list_h as isize)),
-            KeyCode::PageDown => self.list.sel = step(self.list.sel, list_h as isize),
-            KeyCode::Home => self.list.sel = 0,
-            KeyCode::End => self.list.sel = n.saturating_sub(1),
-            KeyCode::Char('/') => self.list.searching = true,
-            KeyCode::Enter => self.connect_selected(fx),
+            KeyCode::Up | KeyCode::Char('k') => self.list.move_rows(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.list.move_rows(1),
+            KeyCode::PageUp => self.list.move_rows(-(list_h.max(1) as isize)),
+            KeyCode::PageDown => self.list.move_rows(list_h.max(1) as isize),
+            KeyCode::Home => self.list.go_row(0),
+            KeyCode::End => self.list.go_row(rows.saturating_sub(1)),
+            KeyCode::Char('/') => {
+                self.list.searching = true;
+                self.list.hdr = None;
+            }
+            // On a header Enter folds or opens the group; nothing else acts there.
+            KeyCode::Enter => match self.list.hdr.clone() {
+                Some(g) => self.list.toggle_group(&g),
+                None => self.connect_selected(fx),
+            },
+            KeyCode::Left => match self.list.hdr.clone() {
+                Some(g) if !self.list.collapsed.contains(&g) => self.list.toggle_group(&g),
+                Some(_) => {}
+                // Up to the header of the group the connection is in.
+                None => {
+                    if let Some(g) = self.list.selected().map(|c| c.conn.group.clone()).filter(|g| !g.is_empty()) {
+                        self.list.hdr = Some(g);
+                    }
+                }
+            },
+            KeyCode::Right => {
+                if let Some(g) = self.list.hdr.clone().filter(|g| self.list.collapsed.contains(g)) {
+                    self.list.toggle_group(&g);
+                }
+            }
             KeyCode::Char('n') => self.form = Some(ConnForm::blank()),
             KeyCode::Char('e') => self.edit_selected(fx),
             KeyCode::Char('d') | KeyCode::Delete => self.delete_selected(fx),
+            KeyCode::Char('D') => self.duplicate_selected(fx),
             KeyCode::Char('r') => fx.actions.push(Action::LoadConnections),
             KeyCode::Char('y') => self.sync_selected(fx),
+            KeyCode::Char('g') => self.open_group_menu(),
+            KeyCode::Char('H') => self.history_from_list(fx),
             KeyCode::Char('?') | KeyCode::F(1) => fx.help = true,
             KeyCode::Char('q') => self.quit(fx),
             _ => {}
@@ -1493,13 +1671,25 @@ impl App {
         if self.busy.is_some() {
             return;
         }
-        match self.list.selected() {
-            Some(c) => {
-                self.busy = Some(format!("Connecting to {}…", c.conn.name));
-                fx.actions.push(Action::Connect(c.conn.id.clone()));
-            }
+        match self.list.selected().map(|c| (c.conn.id.clone(), c.conn.name.clone())) {
+            Some((id, name)) => self.begin_connect(&id, &name, fx),
             None => fx.note("No connection selected. Press n to add one."),
         }
+    }
+
+    /// `H` on the connections screen: not while a connect is under way, because the connect's
+    /// answer would change screens under the overlay.
+    fn history_from_list(&mut self, fx: &mut Fx) {
+        if self.busy.is_some() {
+            return fx.warn("Connecting… open History when connected");
+        }
+        fx.actions.push(self.open_history());
+    }
+
+    /// Start opening a connection, with the status that says so.
+    pub(super) fn begin_connect(&mut self, id: &str, name: &str, fx: &mut Fx) {
+        self.busy = Some(format!("Connecting to {name}…"));
+        fx.actions.push(Action::Connect(id.to_string()));
     }
 
     fn edit_selected(&mut self, fx: &mut Fx) {
@@ -1517,6 +1707,8 @@ impl App {
                 yes: "Delete".into(),
                 then: Then::DeleteConn(c.conn.id.clone()),
             });
+        } else if self.list.hdr.is_some() {
+            fx.note("A group header is selected. Press g to delete the group");
         }
     }
 
@@ -1614,6 +1806,12 @@ impl App {
             }
             return;
         }
+        if self.groups.is_some() {
+            return self.group_mouse(m, fx);
+        }
+        if self.history.is_some() {
+            return self.history_mouse(m, double, fx);
+        }
         match self.screen {
             Screen::Connections => self.conn_mouse(m, double, fx),
             Screen::Workspace => {
@@ -1681,6 +1879,8 @@ impl App {
                         Some(CBtn::Edit) => self.edit_selected(fx),
                         Some(CBtn::Delete) => self.delete_selected(fx),
                         Some(CBtn::Sync) => self.sync_selected(fx),
+                        Some(CBtn::Groups) => self.open_group_menu(),
+                        Some(CBtn::History) => self.history_from_list(fx),
                         Some(CBtn::Quit) => self.quit(fx),
                         None => {}
                     }
@@ -1689,11 +1889,18 @@ impl App {
                 } else if contains(g.list, x, y) {
                     self.list.searching = false;
                     let row = self.list.scroll + (y - g.list.y) as usize;
-                    if let Some(ListRow::Conn(p)) = self.list.rows().get(row) {
-                        self.list.sel = *p;
-                        if double {
-                            self.connect_selected(fx);
+                    match self.list.rows().get(row).cloned() {
+                        Some(ListRow::Conn(p)) => {
+                            self.list.hdr = None;
+                            self.list.sel = p;
+                            if double {
+                                self.connect_selected(fx);
+                            }
                         }
+                        // A click on a header folds or opens its group; the second click of a
+                        // double-click would undo the first.
+                        Some(ListRow::Header(name)) if !double => self.list.toggle_group(&name),
+                        _ => {}
                     }
                 }
             }
@@ -1722,6 +1929,9 @@ impl App {
                 self.list.items = l.connections;
                 self.list.groups = l.groups;
                 self.list.loaded = true;
+                if self.list.hdr.as_ref().is_some_and(|g| !self.list.group_names().contains(g)) {
+                    self.list.hdr = None;
+                }
                 if let Some(pos) = keep.and_then(|id| self.list.order().iter().position(|i| self.list.items[*i].conn.id == id)) {
                     self.list.sel = pos;
                 }
@@ -1734,6 +1944,8 @@ impl App {
                 self.busy = None;
                 match res {
                     Ok(o) => {
+                        // An overlay opened before this answer came would sit on the new workspace.
+                        self.history = None;
                         let mut ws = Workspace::new(o);
                         ws.env = self.env.clone();
                         // A sync that started on the connections screen is still running: this
@@ -1742,10 +1954,15 @@ impl App {
                             ws.set_job(Some(&j.label));
                             j.ws_gen = Some(ws.gen);
                         }
+                        if let Some(sql) = self.pending_sql.take() {
+                            ws.new_sql_with(&sql);
+                            fx.note("Opened in a new SQL tab. Press F5 to run it");
+                        }
                         self.ws = Some(ws);
                         self.screen = Screen::Workspace;
                     }
                     Err(e) => {
+                        self.pending_sql = None;
                         fx.awaited = true;
                         fx.dialog = Some(Dialog::Message { title: "Could not connect".into(), lines: vec![e.message] });
                     }
@@ -1772,6 +1989,31 @@ impl App {
                     });
                 }
             }
+            Msg::History { seq, offset, res } => self.on_history(seq, offset, res),
+            Msg::HistoryCleared(res) => self.on_history_cleared(res, &mut fx),
+            Msg::Copied { res } => match res {
+                Ok(c) if c.via_osc52 => fx.note("Sent to the terminal (OSC 52) — paste to check, some terminals ignore it"),
+                Ok(c) => fx.note(format!("Copied {} character{}", c.chars, if c.chars == 1 { "" } else { "s" })),
+                // The size message is a whole sentence already, and a narrow status line has no room for more.
+                Err(e) if e.message == clip::OSC52_TOO_BIG => fx.warn(e.message),
+                Err(e) => fx.warn(format!("Not copied: {}", e.message)),
+            },
+            Msg::Grouped { name, op, res } => match res {
+                Ok(()) => {
+                    self.on_grouped(&name, &op);
+                    fx.note(match &op {
+                        GroupOp::New => format!("Group \"{name}\" created"),
+                        GroupOp::Rename(to) => format!("Group \"{name}\" renamed to \"{to}\""),
+                        GroupOp::Delete => format!("Group \"{name}\" deleted; its connections have no group now"),
+                    });
+                    fx.actions.push(Action::LoadConnections);
+                }
+                Err(e) => fx.warn(e.message),
+            },
+            Msg::Duplicated(res) => match res {
+                Ok(item) => self.on_duplicated(&item, &mut fx),
+                Err(e) => fx.warn(format!("Could not copy the connection: {}", e.message)),
+            },
             Msg::Deleted(res) => match res {
                 Ok(()) => {
                     fx.note("Deleted");
@@ -1783,6 +2025,7 @@ impl App {
             // The answer of a workspace that is gone says nothing the user can act on.
             Msg::Failed { gen, message } => {
                 self.busy = None;
+                self.pending_sql = None;
                 if let Some(ws) = self.ws.as_mut().filter(|w| Some(w.gen) == gen) {
                     ws.end_job();
                 }
