@@ -394,7 +394,11 @@ pub fn value_literal(d: Dialect, v: &Value) -> String {
 /// Whether a declared column type holds raw bytes (copied as hex, never as display text).
 pub fn is_binary_type(data_type: &str) -> bool {
     let t = data_type.to_ascii_lowercase();
-    t.contains("blob") || t == "bytea" || t.contains("binary")
+    let mut base = t.split('(').next().unwrap_or("").trim();
+    for suffix in ["unsigned", "zerofill"] {
+        base = base.strip_suffix(suffix).map(str::trim_end).unwrap_or(base);
+    }
+    matches!(base, "blob" | "tinyblob" | "mediumblob" | "longblob" | "bytea" | "binary" | "varbinary")
 }
 
 /// SELECT expression that makes the database itself hex-encode a binary column, aliased
@@ -406,6 +410,18 @@ pub fn hex_select_expr(d: Dialect, col: &str) -> String {
         Dialect::My => format!("HEX({q}) AS {q}"),
         Dialect::Pg => format!("encode({q}, 'hex') AS {q}"),
     }
+}
+
+/// SQLite only: one tagged text per value of a blob-affinity column, so the storage class
+/// survives the copy (`b` blob as hex, `i` integer, `r` real, `t` text as hex of its bytes;
+/// NULL stays NULL). Text goes as hex so NUL bytes and invalid UTF-8 survive, and `%!.17g`
+/// (not `%.17g`, which SQLite caps at 16 digits) keeps every real exact.
+pub fn tagged_select_expr(col: &str) -> String {
+    let q = quote_ident(Dialect::Sqlite, col);
+    format!(
+        "CASE typeof({q}) WHEN 'null' THEN NULL WHEN 'blob' THEN 'b' || hex({q}) WHEN 'integer' THEN 'i' || CAST({q} AS TEXT) \
+         WHEN 'real' THEN 'r' || printf('%!.17g', {q}) ELSE 't' || hex({q}) END AS {q}"
+    )
 }
 
 /// A binary literal for hex text produced by the database. Anything that is not an
@@ -461,6 +477,9 @@ pub struct ColumnInfo {
     pub nullable: bool,
     pub default: Option<String>,
     pub primary_key: bool,
+    /// Postgres identity column: `'a'` = ALWAYS, `'d'` = BY DEFAULT.
+    #[serde(skip)]
+    pub identity: Option<char>,
 }
 
 pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Result<Vec<ColumnInfo>> {
@@ -483,19 +502,29 @@ pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Re
                     nullable: row.get(3).cloned().flatten().as_deref() != Some("1"),
                     default: row.get(4).cloned().flatten(),
                     primary_key: row.get(5).cloned().flatten().map(|p| p != "0").unwrap_or(false),
+                    identity: None,
                 })
                 .collect())
         }
         Dialect::Pg => {
             let rel = quote_literal(d, &table_ref(d, if schema.is_empty() { "public" } else { schema }, table));
-            let sql = format!(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
-                 pg_get_expr(ad.adbin, ad.adrelid), \
-                 EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey)) \
-                 FROM pg_attribute a LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
-                 WHERE a.attrelid = {rel}::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
-            );
-            let r = query_rows(pool, &sql).await?;
+            let sql = |identity: &str| {
+                format!(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+                     pg_get_expr(ad.adbin, ad.adrelid), \
+                     EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey)), \
+                     {identity} \
+                     FROM pg_attribute a LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+                     WHERE a.attrelid = {rel}::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+                )
+            };
+            // `attidentity` exists from Postgres 10; older servers (and some forks) lack it,
+            // and they have no identity columns, so retry without it instead of failing.
+            let r = match query_rows(pool, &sql("a.attidentity::text")).await {
+                Ok(r) => r,
+                Err(e) if e.to_string().contains("attidentity") => query_rows(pool, &sql("''")).await?,
+                Err(e) => return Err(e),
+            };
             Ok(r.rows
                 .into_iter()
                 .map(|row| ColumnInfo {
@@ -504,6 +533,7 @@ pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Re
                     nullable: truthy(&row.get(2).cloned().flatten()),
                     default: row.get(3).cloned().flatten(),
                     primary_key: truthy(&row.get(4).cloned().flatten()),
+                    identity: row.get(5).cloned().flatten().and_then(|v| v.chars().next()).filter(|c| matches!(c, 'a' | 'd')),
                 })
                 .collect())
         }
@@ -523,6 +553,7 @@ pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Re
                     nullable: truthy(&row.get(2).cloned().flatten()),
                     default: row.get(3).cloned().flatten(),
                     primary_key: truthy(&row.get(4).cloned().flatten()),
+                    identity: None,
                 })
                 .collect())
         }
@@ -777,9 +808,16 @@ mod tests {
         for t in ["BLOB", "blob", "TINYBLOB", "longblob", "bytea", "BYTEA", "binary(16)", "VARBINARY(32)"] {
             assert!(is_binary_type(t), "{t}");
         }
-        for t in ["TEXT", "integer", "varchar(10)", "", "bit"] {
+        for t in ["TEXT", "integer", "varchar(10)", "", "bit", "binary_mode", "enum('binary','text')", "set('blob')", "json"] {
             assert!(!is_binary_type(t), "{t}");
         }
+    }
+
+    #[test]
+    fn tagged_select_expr_quotes_column() {
+        let e = tagged_select_expr("d x");
+        assert!(e.starts_with("CASE typeof(\"d x\") WHEN 'null' THEN NULL"), "{e}");
+        assert!(e.contains("'b' || hex(\"d x\")") && e.ends_with("END AS \"d x\""), "{e}");
     }
 
     #[test]

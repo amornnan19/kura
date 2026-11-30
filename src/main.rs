@@ -536,7 +536,9 @@ async fn import(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<o
 async fn restore(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<SqlBody>) -> ApiResult {
     let c = find_conn(&s, &id)?;
     let p = pool_for(&s, &id).await?;
-    let stmts = ops::split_sql(&b.sql);
+    // Split the way this database lexes: a SQLite/Postgres text ending in `\` must not be
+    // read as an escaped quote, or later rows are cut and comments stripped silently.
+    let stmts = ops::split_sql_for(p.dialect(), &b.sql);
     if stmts.is_empty() {
         return Err(err("The file has no SQL statements"));
     }
