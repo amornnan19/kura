@@ -3,6 +3,8 @@ name = "kura"
 version = "0.1.0"
 edition = "2021"
 description = "Kura (蔵) - a local web database client"
+license-file = "LICENSE"
+repository = "https://github.com/amornnan19/kura"
 
 [[bin]]
 name = "kura"

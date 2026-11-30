@@ -14,3 +14,8 @@ Features: connections with groups, tags and Safe Mode (off / ask first / read on
 table data with filters, sorting, inline edits and commit; structure editing; SQL editor;
 CSV/JSON export; CSV import; .sql backup and restore; sync between connections;
 query history; Catppuccin Frappé and Classic Dark themes; open workspaces in new windows.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE). Free for personal, research, educational and
+other noncommercial use. Commercial use is not permitted.
