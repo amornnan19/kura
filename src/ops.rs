@@ -120,7 +120,8 @@ fn statement_writes(s: &str) -> bool {
     match words.first().copied().unwrap_or("") {
         "select" => has("into"),
         "explain" => has("analyze") || has("analyse"),
-        "show" | "describe" | "desc" | "values" | "table" => false,
+        // `use` only switches the default database (MySQL); it changes no data.
+        "show" | "describe" | "desc" | "values" | "table" | "use" => false,
         "with" => ["insert", "update", "delete", "merge"].iter().any(|k| has(k)),
         "pragma" => {
             const READ_PRAGMAS: [&str; 8] = [
@@ -811,6 +812,7 @@ mod tests {
             "PRAGMA index_list(orders)",
             "PRAGMA foreign_key_list(orders)",
             "SHOW TABLES",
+            "USE kt",
             "VALUES (1)",
         ] {
             assert!(!is_write(sql), "should be a read: {sql:?}");

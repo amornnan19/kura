@@ -276,14 +276,40 @@ pub async fn run_sql_readonly(pool: &Pool, sql: &str, split: &[String]) -> anyho
         Pool::My(p) => {
             let mut conn = p.acquire().await?;
             let mut out = Vec::new();
+            let mut res = Ok(());
             for stmt in split {
                 let r = my_one_readonly(&mut conn, stmt).await;
                 let _ = ctl!(conn, "ROLLBACK");
-                out.extend(r?);
+                match r {
+                    Ok(rows) => out.extend(rows),
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
             }
-            Ok(out)
+            // A `USE` leaves this connection on another database; don't hand it back to
+            // the pool, or a later request would silently run there.
+            if split.iter().any(|s| is_plain_use(s)) {
+                let _ = sqlx::Connection::close(conn.detach()).await;
+            }
+            res.map(|()| out)
         }
     }
+}
+
+/// `USE name` and nothing else: one identifier, optionally quoted, optional `;`.
+fn is_plain_use(stmt: &str) -> bool {
+    let s = stmt.trim().trim_end_matches(';').trim_end();
+    let Some(rest) = s.get(..3).filter(|w| w.eq_ignore_ascii_case("use")).map(|_| &s[3..]) else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let name = rest.trim();
+    let name = name.strip_prefix('`').and_then(|n| n.strip_suffix('`')).unwrap_or(name);
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 fn pg_one_readonly<'a>(conn: &'a mut sqlx::PgConnection, stmt: &'a str) -> BoxFuture<'a, anyhow::Result<Vec<StatementResult>>> {
@@ -299,7 +325,11 @@ fn my_one_readonly<'a>(conn: &'a mut sqlx::MySqlConnection, stmt: &'a str) -> Bo
     // Re-applied before every statement: a statement could have flipped it back.
     ctl!(conn, "SET SESSION TRANSACTION READ ONLY")?;
     ctl!(conn, "START TRANSACTION READ ONLY")?;
-    sqlx::Executor::prepare(&mut *conn, stmt).await?;
+    // `USE` is not allowed in the prepared-statement protocol. A plain `USE name` is a
+    // single command that changes no data, so it skips the one-statement check.
+    if !is_plain_use(stmt) {
+        sqlx::Executor::prepare(&mut *conn, stmt).await?;
+    }
     Ok(run_many!(&mut *conn, stmt, QUERY_ROW_CAP))
     })
 }
@@ -827,6 +857,17 @@ mod tests {
         }
         for t in ["TEXT", "integer", "varchar(10)", "", "bit", "binary_mode", "enum('binary','text')", "set('blob')", "json"] {
             assert!(!is_binary_type(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn plain_use_is_only_one_identifier() {
+        for ok in ["USE kt", "use kt;", "  Use `my db_2`  ", "USE a$b", "USE\tkt"] {
+            let ok = ok.replace("my db_2", "my_db_2");
+            assert!(is_plain_use(&ok), "{ok:?}");
+        }
+        for bad in ["USE", "USE ;", "usekt", "USE kt; INSERT INTO t VALUES (1)", "USE kt INSERT", "USE `a`b`", "USE 'kt'", "used kt", "USE k-t"] {
+            assert!(!is_plain_use(bad), "{bad:?}");
         }
     }
 
