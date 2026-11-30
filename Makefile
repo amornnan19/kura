@@ -15,7 +15,7 @@ API_PORT  ?= 4799
 BIN := ./target/debug/kura
 
 .DEFAULT_GOAL := help
-.PHONY: help build release test lint check web web-demo tui tui-demo \
+.PHONY: help build release test lint check install uninstall web web-demo tui tui-demo \
         db-up db-wait db-seed db-down db-status db-logs psql mysql \
         dev-connections dev clean-data
 
@@ -37,6 +37,16 @@ lint: ## Clippy with warnings as errors
 	cargo clippy --all-targets -- -D warnings
 
 check: lint test ## Lint and test
+
+# ---------------------------------------------------------------- install
+
+install: ## Install `kura` into ~/.cargo/bin so it runs from anywhere (`kura update` later)
+	cargo install --locked --force --path .
+	@command -v kura >/dev/null && echo "Installed: $$(kura --version) at $$(command -v kura)" || \
+		echo "Installed into ~/.cargo/bin, which is not on your PATH yet: add it to your shell profile."
+
+uninstall: ## Remove the installed `kura`
+	cargo uninstall kura
 
 # ---------------------------------------------------------------- run
 

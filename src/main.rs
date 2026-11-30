@@ -11,6 +11,7 @@ mod ops;
 mod screenshot;
 mod store;
 mod tui;
+mod update;
 
 use crate::core::{Core, CoreError, SyncRequest, TableQuery};
 use axum::extract::{Path, Query, Request, State};
@@ -303,6 +304,10 @@ struct Args {
     shot_size: (u32, u32),
     demo: bool,
     tui: bool,
+    /// `kura update`: rebuild and reinstall from the source folder.
+    update: bool,
+    /// `kura update --no-pull`: rebuild what is in the source folder now.
+    no_pull: bool,
 }
 
 fn parse_args() -> Args {
@@ -323,10 +328,21 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
         shot_size: (760, 500),
         demo: false,
         tui: false,
+        update: false,
+        no_pull: false,
     };
     let mut it = args.peekable();
     if it.next_if(|a| a == "tui").is_some() {
         a.tui = true;
+    } else if it.next_if(|a| a == "update").is_some() {
+        a.update = true;
+        for arg in it {
+            match arg.as_str() {
+                "--no-pull" => a.no_pull = true,
+                other => return Err(format!("update does not take {other} (only --no-pull)")),
+            }
+        }
+        return Ok(a);
     }
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -344,11 +360,17 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--demo" => a.demo = true,
+            "-V" | "--version" => {
+                println!("{APP_NAME} {VERSION} ({})", update::COMMIT);
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!(
                     "{APP_NAME} {VERSION} — local web database client\n\n\
                      Usage: kura [--port N] [--data-dir DIR] [--no-open] [--demo]\n\
                      \x20      kura tui [--data-dir DIR] [--demo]\n\
+                     \x20      kura update [--no-pull]   rebuild and reinstall from the source folder\n\
+                     \x20      kura --version\n\
                      \x20      kura --screenshot out.png [--shot-route '#/...'] [--shot-size 760x500]"
                 );
                 std::process::exit(0);
@@ -362,6 +384,9 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = parse_args();
+    if args.update {
+        return update::run(!args.no_pull);
+    }
     let shooting = args.screenshot.is_some();
 
     // A screenshot run uses a fresh, empty data folder so it never touches saved connections.
@@ -492,6 +517,15 @@ mod tests {
         assert!(!parse(&["--data-dir", "/x"]).unwrap().tui);
         // `tui` only counts as the first word.
         assert!(!parse(&["--demo", "tui"]).unwrap().tui);
+    }
+
+    #[test]
+    fn update_subcommand_takes_only_no_pull() {
+        let a = parse(&["update"]).unwrap();
+        assert!(a.update && !a.no_pull && !a.tui);
+        assert!(parse(&["update", "--no-pull"]).unwrap().no_pull);
+        assert!(parse(&["update", "--port", "1"]).is_err());
+        assert!(!parse(&["--demo", "update"]).unwrap().update);
     }
 
     #[test]

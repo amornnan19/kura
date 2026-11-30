@@ -15,6 +15,21 @@ table data with filters, sorting, inline edits and commit; structure editing; SQ
 CSV/JSON export; CSV import; .sql backup and restore; sync between connections;
 query history; Catppuccin Frappé and Classic Dark themes; open workspaces in new windows.
 
+## Install
+
+    make install        # builds a release binary into ~/.cargo/bin/kura
+    kura                # web UI, from any folder
+    kura tui            # terminal UI
+    kura update         # pull the latest code into the source folder and reinstall
+    kura update --no-pull   # reinstall what is in the source folder now (e.g. local edits)
+    kura --version      # version and the git commit it was built from
+
+`kura update` rebuilds from the folder `make install` was run in. It pulls only when that folder
+is a clean git checkout with an upstream; with local changes it builds what is there. If you move
+the source folder, run `make install` again from the new place. `make uninstall` removes the binary.
+The installed `kura` keeps its data in `~/Library/Application Support/Kura` (use `--data-dir` to pick
+another folder; `make tui` / `make web` keep using `.kura-dev`).
+
 ## Terminal UI
 
     cargo run -- tui                       # same saved connections as the web UI
