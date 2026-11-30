@@ -49,6 +49,14 @@ pub enum Action {
     Restore { gen: u64, conn: String, sql: Arc<String>, confirmed: bool },
     /// The columns of a table, for the import preview; the answer carries `seq`.
     Structure { gen: u64, conn: String, entry: TableEntry, seq: u64 },
+    /// The tables of the source of a sync. A sync has no workspace generation: it also starts
+    /// from the connections screen, so its answers carry a `token` instead.
+    SyncTables { token: u64, conn: String },
+    Sync { token: u64, req: Arc<SyncReq>, step: SyncStep },
+    /// The columns of a table, for its structure view.
+    Columns { gen: u64, conn: String, tab: u64, seq: u64, entry: TableEntry },
+    /// A structure change, or only its SQL (`preview`). `form` names the dialog waiting for it.
+    Ddl { gen: u64, conn: String, req: Arc<DdlReq>, preview: bool, confirmed: bool, form: Option<u64> },
 }
 
 impl Action {
@@ -63,7 +71,9 @@ impl Action {
             | Action::ReadFile { gen, .. }
             | Action::Import { gen, .. }
             | Action::Restore { gen, .. }
-            | Action::Structure { gen, .. } => Some(*gen),
+            | Action::Structure { gen, .. }
+            | Action::Columns { gen, .. }
+            | Action::Ddl { gen, .. } => Some(*gen),
             _ => None,
         }
     }
@@ -93,6 +103,11 @@ pub enum Msg {
     Imported { gen: u64, req: Arc<ImportReq>, res: Result<Ran, CoreError> },
     Restored { gen: u64, sql: Arc<String>, res: Result<Ran, CoreError> },
     Structure { gen: u64, seq: u64, table: String, res: Result<Vec<String>, CoreError> },
+    SyncTables { token: u64, res: Result<Vec<TableEntry>, CoreError> },
+    /// The request comes back so that a Safe Mode question can send it again.
+    Synced { token: u64, req: Arc<SyncReq>, step: SyncStep, res: Result<SyncOut, CoreError> },
+    Columns { gen: u64, tab: u64, seq: u64, res: Result<Vec<StructCol>, CoreError> },
+    Ddl { gen: u64, form: Option<u64>, req: Arc<DdlReq>, preview: bool, res: Result<DdlDone, CoreError> },
 }
 
 /// What a confirmation dialog does on "yes".
@@ -112,6 +127,12 @@ pub enum Then {
     /// A file job is running: quitting or disconnecting may cut it off part-way. Only `y` or a click says yes.
     QuitJob,
     DisconnectJob,
+    /// Run a structure change. `confirmed` when the statements shown were Safe Mode's question.
+    Ddl { req: Arc<DdlReq>, confirmed: bool },
+    /// A drop or an emptying was asked about: now show its SQL.
+    DdlAsk(Arc<DdlReq>),
+    /// Safe Mode level 1 asked about a sync: send it again, confirmed.
+    Sync(Arc<SyncReq>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,10 +171,14 @@ pub struct ValueDlg {
     pub binary: bool,
     /// A question shown inside the box: the text stays until it is answered.
     pub asking: Option<ValueAsk>,
+    /// The form this box was opened from; closing the box gives it back.
+    pub back: Option<Box<FileDlg>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ValueAsk {
+    /// Ctrl+C was pressed while a job runs; the number counts the pending changes quitting would lose.
+    QuitJob(usize),
     /// Esc was pressed with changes.
     Discard,
     /// Ctrl+C was pressed; the number counts every change that quitting would lose.
@@ -180,7 +205,7 @@ impl ValueDlg {
         if read_only {
             ta.set_cursor_style(Style::default());
         }
-        ValueDlg { title, target, ta, orig, null, binary, asking: None }
+        ValueDlg { title, target, ta, orig, null, binary, asking: None, back: None }
     }
 
     pub fn read_only(&self) -> bool {
@@ -251,6 +276,8 @@ pub enum DlgBtn {
     No,
     Ok,
     Null,
+    /// Read the SQL without running it.
+    Preview,
 }
 
 /// Side effects a screen asks for while handling one input.
@@ -264,6 +291,8 @@ pub struct Fx {
     pub dialog: Option<Dialog>,
     pub help: bool,
     pub disconnect: bool,
+    /// Ctrl+Y or [Sync] on the workspace: sync from its connection.
+    pub sync: bool,
 }
 
 impl Fx {
@@ -283,6 +312,7 @@ pub enum CBtn {
     New,
     Edit,
     Delete,
+    Sync,
     Quit,
 }
 
@@ -306,7 +336,7 @@ pub fn conn_buttons(bar: Rect) -> Vec<Placed<CBtn>> {
         bar.x + 1,
         bar.y,
         bar.x + bar.width,
-        &[("Connect", CBtn::Connect), ("New n", CBtn::New), ("Edit e", CBtn::Edit), ("Delete d", CBtn::Delete), ("Quit q", CBtn::Quit)],
+        &[("Connect", CBtn::Connect), ("New n", CBtn::New), ("Edit e", CBtn::Edit), ("Delete d", CBtn::Delete), ("Sync y", CBtn::Sync), ("Quit q", CBtn::Quit)],
     )
 }
 
@@ -816,7 +846,7 @@ pub fn value_view(size: Rect, v: &ValueDlg) -> ValueView {
     let btn_y = outer.y + outer.height.saturating_sub(2);
     let wide = outer.width >= 38;
     let items: Vec<(&str, DlgBtn)> = if let Some(ask) = v.asking {
-        vec![(if matches!(ask, ValueAsk::Quit(_)) { "Quit" } else { "Discard" }, DlgBtn::Yes), ("Keep editing", DlgBtn::No)]
+        vec![(if matches!(ask, ValueAsk::Quit(_) | ValueAsk::QuitJob(_)) { "Quit" } else { "Discard" }, DlgBtn::Yes), ("Keep editing", DlgBtn::No)]
     } else if v.read_only() {
         vec![(if wide { "Close Esc" } else { "Close" }, DlgBtn::Ok)]
     } else if wide {
@@ -862,7 +892,21 @@ pub struct App {
     pub busy: Option<String>,
     /// Home and default folders of the file features.
     pub env: FileEnv,
+    /// The sync that is reading or running, if one is. It lives here, not on the workspace,
+    /// because a sync also starts from the connections screen.
+    pub sync_job: Option<SyncJob>,
     last_click: Option<(Instant, u16, u16)>,
+}
+
+/// A step of a sync in flight: the answers that carry its `token` are the only ones taken.
+#[derive(Clone, Debug)]
+pub struct SyncJob {
+    pub token: u64,
+    pub label: String,
+    /// The workspace whose tabs the job locked, if there was one.
+    pub ws_gen: Option<u64>,
+    /// The connection being synced from, until its tables are read.
+    pub source: Option<ConnItem>,
 }
 
 fn ctrl(k: &KeyEvent) -> bool {
@@ -871,7 +915,7 @@ fn ctrl(k: &KeyEvent) -> bool {
 
 impl App {
     pub fn new(size: Rect) -> Self {
-        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, env: FileEnv::system(), last_click: None }
+        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, env: FileEnv::system(), sync_job: None, last_click: None }
     }
 
     /// Kura's data folder, where nothing is exported or backed up.
@@ -1006,7 +1050,18 @@ impl App {
             self.help = true;
             self.help_scroll = 0;
         }
-        let mut actions = fx.actions;
+        let mut actions = std::mem::take(&mut fx.actions);
+        if fx.sync {
+            let source = self.ws.as_ref().map(|w| w.conn.clone());
+            let mut sfx = Fx::default();
+            if let Some(source) = source {
+                self.start_sync(source, &mut sfx);
+            }
+            if let Some(s) = sfx.status.take() {
+                self.status = Some(s);
+            }
+            actions.extend(sfx.actions);
+        }
         if fx.disconnect {
             self.disconnect(&mut actions);
         }
@@ -1019,11 +1074,10 @@ impl App {
 
     /// The question asked before leaving while a file job runs, or None when none does.
     fn job_question(&self, what: &str, then: Then) -> Option<Dialog> {
-        let ws = self.ws.as_ref()?;
-        let name = ws.job_name()?;
+        let name = self.sync_job.as_ref().map(|_| "sync").or_else(|| self.ws.as_ref().and_then(|w| w.job_name()))?;
         let a = if name.starts_with(['a', 'e', 'i', 'o', 'u']) { "An" } else { "A" };
         let mut line = format!("{a} {name} is still running. {what} anyway? It may be cut off part-way.");
-        let pending: usize = ws.tabs.iter().map(|t| t.pending()).sum();
+        let pending: usize = self.ws.as_ref().map_or(0, |ws| ws.tabs.iter().map(|t| t.pending()).sum());
         if pending > 0 {
             line.push_str(&format!(" {pending} pending change(s) are dropped too."));
         }
@@ -1063,12 +1117,19 @@ impl App {
             if matches!(&self.dialog, Some(Dialog::Confirm { then: Then::Quit, .. })) {
                 return fx.actions.push(Action::Quit);
             }
+            let running = self.job_question("Quit", Then::QuitJob).is_some();
+            let pending = self.ws.as_ref().map_or(0, |w| w.tabs.iter().map(|t| t.pending()).sum::<usize>());
             if let Some(Dialog::Value(v)) = self.dialog.as_mut() {
                 // The box's text is lost on quit too: ask inside it, so cancelling gets it back.
                 if matches!(v.asking, Some(ValueAsk::Quit(_))) {
                     return fx.actions.push(Action::Quit);
                 }
-                let n = self.ws.as_ref().map_or(0, |w| w.tabs.iter().map(|t| t.pending()).sum::<usize>()) + usize::from(v.changed());
+                let n = pending + usize::from(v.changed());
+                // A running job may be cut off by quitting: that is asked even with nothing to lose.
+                if running {
+                    v.asking = Some(ValueAsk::QuitJob(n));
+                    return;
+                }
                 if n == 0 {
                     return fx.actions.push(Action::Quit);
                 }
@@ -1184,6 +1245,23 @@ impl App {
                     ws.run_out(out, fx);
                 }
             }
+            Out::Sync { req, show } => self.sync_go(req, show, fx),
+            // The form stays open until the SQL comes back: an error belongs in it.
+            Out::Ddl(req) => {
+                let id = super::workspace::next_id();
+                let started = self.ws.as_mut().is_some_and(|ws| ws.ddl_preview(req, Some(id), fx));
+                if started {
+                    if let Some(Dialog::File(d)) = self.dialog.as_mut() {
+                        d.set_awaiting(Some(id));
+                    }
+                }
+            }
+            Out::Table(act, entry) => {
+                self.dialog = None;
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.table_act(act, entry, fx);
+                }
+            }
             out => {
                 self.dialog = None;
                 if let Some(ws) = self.ws.as_mut() {
@@ -1238,7 +1316,7 @@ impl App {
                     (DlgBtn::Null, false) => ValueAct::Null,
                     (DlgBtn::Null, true) => ValueAct::Resume,
                     (DlgBtn::No, false) => ValueAct::Cancel,
-                    (DlgBtn::Ok, _) => ValueAct::Discard,
+                    (DlgBtn::Ok | DlgBtn::Preview, _) => ValueAct::Discard,
                 });
             }
             MouseEventKind::ScrollUp => v.scroll(-3),
@@ -1262,7 +1340,7 @@ impl App {
                 }
             }
             Some(ValueAct::Discard) => {
-                if matches!(v.asking, Some(ValueAsk::Quit(_))) {
+                if matches!(v.asking, Some(ValueAsk::Quit(_) | ValueAsk::QuitJob(_))) {
                     fx.actions.push(Action::Quit);
                 }
                 true
@@ -1275,6 +1353,8 @@ impl App {
         };
         if !close {
             self.dialog = Some(Dialog::Value(v));
+        } else if let Some(back) = v.back.take() {
+            self.dialog = Some(Dialog::File(back));
         }
     }
 
@@ -1322,6 +1402,17 @@ impl App {
                     ws.start_restore(sql, true, fx);
                 }
             }
+            Then::Ddl { req, confirmed } => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.start_ddl(req, confirmed, fx);
+                }
+            }
+            Then::DdlAsk(req) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.ddl_preview(req, None, fx);
+                }
+            }
+            Then::Sync(req) => self.run_sync(req, true, fx),
             Then::Discard(tab) => {
                 if let Some(ws) = self.ws.as_mut() {
                     ws.discard(tab);
@@ -1383,9 +1474,18 @@ impl App {
             KeyCode::Char('e') => self.edit_selected(fx),
             KeyCode::Char('d') | KeyCode::Delete => self.delete_selected(fx),
             KeyCode::Char('r') => fx.actions.push(Action::LoadConnections),
+            KeyCode::Char('y') => self.sync_selected(fx),
             KeyCode::Char('?') | KeyCode::F(1) => fx.help = true,
             KeyCode::Char('q') => self.quit(fx),
             _ => {}
+        }
+    }
+
+    /// `y` on the connections screen: sync from the selected connection.
+    fn sync_selected(&mut self, fx: &mut Fx) {
+        match self.list.selected().cloned() {
+            Some(c) => self.start_sync(c, fx),
+            None => fx.note("No connection selected"),
         }
     }
 
@@ -1580,6 +1680,7 @@ impl App {
                         Some(CBtn::New) => self.form = Some(ConnForm::blank()),
                         Some(CBtn::Edit) => self.edit_selected(fx),
                         Some(CBtn::Delete) => self.delete_selected(fx),
+                        Some(CBtn::Sync) => self.sync_selected(fx),
                         Some(CBtn::Quit) => self.quit(fx),
                         None => {}
                     }
@@ -1635,6 +1736,12 @@ impl App {
                     Ok(o) => {
                         let mut ws = Workspace::new(o);
                         ws.env = self.env.clone();
+                        // A sync that started on the connections screen is still running: this
+                        // workspace does not touch the databases until it is over.
+                        if let Some(j) = self.sync_job.as_mut() {
+                            ws.set_job(Some(&j.label));
+                            j.ws_gen = Some(ws.gen);
+                        }
                         self.ws = Some(ws);
                         self.screen = Screen::Workspace;
                     }
@@ -1748,6 +1855,14 @@ impl App {
                     ws.on_restored(sql, res, &mut fx);
                 }
             }
+            Msg::Columns { gen, tab, seq, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_columns(tab, seq, res);
+                }
+            }
+            Msg::Ddl { gen, form, req, preview, res } => self.on_ddl_msg(gen, form, req, preview, res, &mut fx),
+            Msg::SyncTables { token, res } => self.on_sync_tables(token, res, &mut fx),
+            Msg::Synced { token, req, step, res } => self.on_synced(token, req, step, res, &mut fx),
             // The columns an open import preview waits for. They go into that dialog in place;
             // an answer for a preview that is gone (or another dialog) changes nothing.
             Msg::Structure { gen, seq, table, res } => {

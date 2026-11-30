@@ -68,6 +68,21 @@ Keys (press `?` for the list in the app):
   leave the editor first. Path fields take `~` and `Tab` completion and ask before replacing a file
   (`y`); files go to `~/Downloads` (or the current folder) unless you change the path. Safe Mode
   applies to import and restore: "ask" shows the statements, "read only" refuses.
+- Sync: `Ctrl+Y` (or `[Sync]` in the top bar, or `y` on the connections screen) copies tables from the
+  connection you are on to another saved connection: pick the target (every saved connection but the
+  source), the tables, and structure / data / "replace tables that exist". `Enter` shows the SQL in a
+  scrollable box (`Esc` returns to the form); `Ctrl+S` or `[Sync]` runs it as one job (the tabs lock
+  and leaving asks first; while it runs no other job starts on the workspace). Safe Mode is the target's:
+  "ask" lists the statements, and the count in its heading comes from a preview made just before the
+  run (when Core lists fewer than 20 the list is the count); "read only" refuses. A table name that
+  exists in several Postgres schemas is synced together (the form warns); a MySQL target says its structure changes are saved at once.
+- Structure: `t` on a data tab (or `[Structure]`) lists the table's columns (name, type, null,
+  default, key); `t` goes back. `a` adds a column, `r` renames, `Enter` or `e` changes type, NULL rule
+  and default (SQLite refuses, with Core's message), `-` drops (asks), `R` reloads, and `m` opens the
+  table menu: rename, empty (asks), drop (asks, closes the tab). `c` or `+` on the tables pane (or the
+  `[+]` button) opens a new-table form with a column list (`+`/`-` in the list add and remove columns).
+  Every change shows its SQL first and runs only after `y`; Safe Mode still applies (level 1 asks,
+  level 2 refuses). A MySQL column with AUTO_INCREMENT or ON UPDATE is not changed here (use a SQL query, so the attribute is kept). Views are listed but not changed here, and changes wait for pending cell edits.
 - `Ctrl+C` quits from anywhere (it asks first when edits are pending); the terminal is restored on exit, on errors, on panics and on SIGTERM/SIGHUP. Pasting text (bracketed paste) goes into the focused field only.
 
 Mouse: click to select or open, double-click a cell to edit it, click a column header to
@@ -76,7 +91,7 @@ wheel and drag the divider between the panes. To select text with the mouse, hol
 (`Option` in some macOS terminals) while you drag, because the app owns the mouse. Terminals
 without mouse support still work with the keyboard alone.
 
-v1 limits: no structure editing or sync (use the web UI); one
+v1 limits: one
 colour theme; paging, sorting and filtering ask you to commit or discard pending edits first;
 cells are edited as text (a binary column's text is stored as its bytes).
 

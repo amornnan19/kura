@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// to a request of a closed workspace or tab can never be taken for a live one.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_id() -> u64 {
+pub(super) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -63,6 +63,7 @@ pub fn geo(size: Rect, left_user: Option<u16>) -> WsGeo {
 pub enum TopBtn {
     Backup,
     Restore,
+    Sync,
     Safe,
     Disconnect,
     Help,
@@ -80,6 +81,29 @@ pub enum DBtn {
     Discard,
     Export,
     Import,
+    Structure,
+}
+
+/// What a key or a click in the structure view asks the workspace to start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StAct {
+    Add,
+    Rename,
+    Alter,
+    Drop,
+    Menu,
+}
+
+/// The buttons of the structure view of a data tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StBtn {
+    Data,
+    Reload,
+    Add,
+    Rename,
+    Change,
+    Drop,
+    Table,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,6 +160,10 @@ pub fn top_buttons(top: Rect, safe_label: &str) -> Vec<Placed<TopBtn>> {
     if top.width >= 76 {
         items.splice(0..0, [("Backup", TopBtn::Backup), ("Restore", TopBtn::Restore)]);
     }
+    // Sync only on a wider bar still; Ctrl+Y works anywhere.
+    if top.width >= 88 {
+        items.insert(2, ("Sync", TopBtn::Sync));
+    }
     buttons_right(top.x, top.y, top.x + top.width, &items)
 }
 
@@ -145,9 +173,28 @@ pub fn import_button(left: Rect) -> Option<Placed<()>> {
     (b.rect.x >= left.x + 13).then_some(b)
 }
 
+/// The `[+]` button (new table) in the header of the tables pane, left of `[Import]` or alone.
+pub fn new_table_button(left: Rect) -> Option<Placed<()>> {
+    let right = import_button(left).map_or(left.x + left.width, |b| b.rect.x.saturating_sub(1));
+    let b = buttons_right(left.x, left.y, right, &[("+", ())]).into_iter().next()?;
+    (b.rect.x >= left.x + 12).then_some(b)
+}
+
+/// The toolbars of the structure view.
+pub fn structure_buttons(g: &DataGeo) -> (Vec<Placed<StBtn>>, Vec<Placed<StBtn>>) {
+    let one = buttons(g.tb1.x, g.tb1.y, g.tb1.x + g.tb1.width, &[("Data t", StBtn::Data), ("Reload R", StBtn::Reload)]);
+    let narrow = g.tb2.width < 56;
+    let items: &[(&str, StBtn)] = if narrow {
+        &[("+ Col", StBtn::Add), ("Rename", StBtn::Rename), ("Change", StBtn::Change), ("Drop", StBtn::Drop), ("Table", StBtn::Table)]
+    } else {
+        &[("+ Column a", StBtn::Add), ("Rename r", StBtn::Rename), ("Change e", StBtn::Change), ("Drop -", StBtn::Drop), ("Table m", StBtn::Table)]
+    };
+    (one, buttons(g.tb2.x, g.tb2.y, g.tb2.x + g.tb2.width, items))
+}
+
 pub fn data_buttons(g: &DataGeo, pending: usize) -> (Vec<Placed<DBtn>>, Vec<Placed<DBtn>>) {
     let mut one = buttons(g.tb1.x, g.tb1.y, g.tb1.x + g.tb1.width, &[("‹", DBtn::Prev), ("›", DBtn::Next), ("Reload", DBtn::Reload)]);
-    one.extend(buttons_right(g.tb1.x + 16, g.tb1.y, g.tb1.x + g.tb1.width, &[("Filter", DBtn::Filter)]));
+    one.extend(buttons_right(g.tb1.x + 16, g.tb1.y, g.tb1.x + g.tb1.width, &[("Structure t", DBtn::Structure), ("Filter", DBtn::Filter)]));
     // Commit and Discard come first so a narrow terminal drops the row buttons, not these.
     let narrow = g.tb2.width < 44;
     let commit = match (narrow, pending) {
@@ -302,6 +349,44 @@ pub struct DataTab {
     pub editor: Option<CellEditor>,
     /// A file job (export, import, backup, restore) runs: the tab does not touch the database.
     pub locked: bool,
+    /// What the tab shows: the rows, or the columns of the table.
+    pub view: TabView,
+    pub st: StructState,
+}
+
+/// Which of its two views a data tab shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabView {
+    Data,
+    Structure,
+}
+
+/// The columns of the table as the structure view lists them, and the row picked.
+#[derive(Clone, Debug, Default)]
+pub struct StructState {
+    pub cols: Vec<StructCol>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub seq: u64,
+    pub sel: usize,
+    pub off: usize,
+}
+
+impl StructState {
+    /// The rows of the grid: name, type, null, default, key.
+    pub fn rows(&self) -> Vec<Vec<Option<String>>> {
+        self.cols
+            .iter()
+            .map(|c| vec![Some(c.name.clone()), Some(c.data_type.clone()), Some(if c.nullable { "YES" } else { "NO" }.to_string()), c.default.clone(), Some(if c.primary_key { "PK" } else { "" }.to_string())])
+            .collect()
+    }
+
+    pub const HEADERS: [&'static str; 5] = ["column", "type", "null", "default", "key"];
+
+    pub fn widths(&self) -> Vec<u16> {
+        column_widths(&Self::HEADERS.iter().map(|h| (*h).to_string()).collect::<Vec<_>>(), &self.rows())
+    }
 }
 
 impl DataTab {
@@ -336,6 +421,47 @@ impl DataTab {
             deleted: BTreeSet::new(),
             editor: None,
             locked: false,
+            view: TabView::Data,
+            st: StructState::default(),
+        }
+    }
+
+    /// Ask for the columns of the table; the answer carries the new `seq`.
+    pub(super) fn request_structure(&mut self, conn: &str, fx: &mut Fx) {
+        self.st.seq += 1;
+        self.st.loading = true;
+        fx.actions.push(Action::Columns { gen: self.gen, conn: conn.to_string(), tab: self.id, seq: self.st.seq, entry: self.entry.clone() });
+    }
+
+    /// `t`: swap between the rows and the columns of the table. The columns are read again each
+    /// time they are shown, so they are never older than the visit.
+    pub(super) fn toggle_view(&mut self, conn: &str, fx: &mut Fx) {
+        // A change in flight may reload this tab and drop what is typed into it.
+        if self.locked {
+            return fx.warn(BUSY);
+        }
+        match self.view {
+            TabView::Data => {
+                self.editor = None;
+                self.filter_edit = None;
+                self.view = TabView::Structure;
+                self.request_structure(conn, fx);
+            }
+            TabView::Structure => self.view = TabView::Data,
+        }
+    }
+
+    pub(super) fn move_sel(&mut self, d: isize, rows_vis: usize) {
+        let n = self.st.cols.len();
+        if n > 0 {
+            self.st.sel = (self.st.sel as isize + d).clamp(0, n as isize - 1) as usize;
+        }
+        if rows_vis > 0 {
+            if self.st.sel < self.st.off {
+                self.st.off = self.st.sel;
+            } else if self.st.sel >= self.st.off + rows_vis {
+                self.st.off = self.st.sel + 1 - rows_vis;
+            }
         }
     }
 
@@ -382,7 +508,7 @@ impl DataTab {
         }
     }
 
-    fn request(&mut self, conn: &str, page: u64, fx: &mut Fx) {
+    pub(super) fn request(&mut self, conn: &str, page: u64, fx: &mut Fx) {
         self.seq += 1;
         self.loading = true;
         fx.actions.push(Action::LoadPage {
@@ -617,6 +743,11 @@ impl DataTab {
     /// The cursor cell when it may be edited now; otherwise says why not. While a load or a
     /// commit is in flight the edit is queued instead, and opens when that answer arrives.
     fn editable_cell(&mut self, dialog: bool, fx: &mut Fx) -> Option<(usize, usize)> {
+        // A job locks the tab: nothing is edited (and nothing queued) until it is over.
+        if self.locked {
+            fx.warn(BUSY);
+            return None;
+        }
         if self.loading || self.committing {
             self.queue_edit(dialog, fx);
             return None;
@@ -1170,7 +1301,7 @@ impl Workspace {
         self.tabs.get(self.active)
     }
 
-    fn find(&mut self, id: u64) -> Option<&mut Tab> {
+    pub(super) fn find(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id() == id)
     }
 
@@ -1194,7 +1325,7 @@ impl Workspace {
         (hits, Rect::new(x, bar.y, 7.min((bar.x + bar.width).saturating_sub(x)), 1))
     }
 
-    fn open_table(&mut self, idx: usize, fx: &mut Fx) {
+    pub(super) fn open_table(&mut self, idx: usize, fx: &mut Fx) {
         let Some(entry) = self.tables.get(idx).cloned() else { return };
         self.tsel = idx;
         self.focus = Focus::Content;
@@ -1501,6 +1632,7 @@ impl Workspace {
             KeyCode::Char('o' | 'i') if c && !self.cell_or_filter_open() => return self.import_key(fx),
             KeyCode::Char('b') if c && !self.typing() => return self.backup_key(fx),
             KeyCode::Char('l') if c && !self.typing() => return self.restore_key(fx),
+            KeyCode::Char('y') if c && !self.typing() => return fx.sync = true,
             KeyCode::Char('s') if c => return self.commit_key(&conn, fx),
             KeyCode::Char('z') if c => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
@@ -1519,6 +1651,8 @@ impl Workspace {
                 KeyCode::Char('d') => return fx.disconnect = true,
                 KeyCode::Char('n') => return self.new_sql(),
                 KeyCode::Char('x') if self.focus == Focus::Content => return self.close_tab(self.active, fx),
+                KeyCode::Char('m') if self.focus == Focus::Content && matches!(self.tab(), Some(Tab::Data(_))) => return self.menu_key(fx),
+                KeyCode::Char('c') if self.focus == Focus::Tables => return self.new_table_key(fx),
                 _ => {}
             }
         }
@@ -1526,6 +1660,9 @@ impl Workspace {
             Focus::Tables => self.tables_key(k, g, fx),
             Focus::Content => {
                 let content = g.content;
+                if matches!(self.tab(), Some(Tab::Data(d)) if d.view == TabView::Structure) {
+                    return self.structure_key(k, content, fx);
+                }
                 match self.tabs.get_mut(self.active) {
                     Some(Tab::Data(d)) => data_key(d, k, content, &conn, fx),
                     Some(Tab::Sql(s)) => {
@@ -1578,6 +1715,7 @@ impl Workspace {
             KeyCode::Left => self.switch_tab(-1),
             KeyCode::Right => self.switch_tab(1),
             KeyCode::Enter => self.open_table(self.tsel, fx),
+            KeyCode::Char('+') => self.new_table_key(fx),
             _ => {}
         }
         if rows > 0 {
@@ -1607,6 +1745,7 @@ impl Workspace {
                         Some(TopBtn::Safe) => self.open_safe(fx),
                         Some(TopBtn::Backup) => self.backup_key(fx),
                         Some(TopBtn::Restore) => self.restore_key(fx),
+                        Some(TopBtn::Sync) => fx.sync = true,
                         Some(TopBtn::Disconnect) => fx.disconnect = true,
                         Some(TopBtn::Help) => fx.help = true,
                         None => {}
@@ -1617,6 +1756,8 @@ impl Workspace {
                     self.focus = Focus::Tables;
                     if y == g.left.y && import_button(g.left).is_some_and(|b| contains(b.rect, x, y)) {
                         self.import_key(fx);
+                    } else if y == g.left.y && new_table_button(g.left).is_some_and(|b| contains(b.rect, x, y)) {
+                        self.new_table_key(fx);
                     }
                     if y > g.left.y {
                         let i = self.tscroll + (y - g.left.y - 1) as usize;
@@ -1637,6 +1778,11 @@ impl Workspace {
                 } else if contains(g.content, x, y) {
                     self.focus = Focus::Content;
                     match self.tabs.get_mut(self.active) {
+                        Some(Tab::Data(d)) if d.view == TabView::Structure => {
+                            if let Some(a) = structure_click(d, x, y, g.content, double, &conn, fx) {
+                                self.structure_act(a, fx);
+                            }
+                        }
                         Some(Tab::Data(d)) => match data_click(d, x, y, g.content, double, &conn, fx) {
                             Some(DBtn::Export) => self.export_key(fx),
                             Some(DBtn::Import) => self.import_key(fx),
@@ -1749,6 +1895,7 @@ fn data_key(d: &mut DataTab, k: KeyEvent, content: Rect, conn: &str, fx: &mut Fx
         }
         KeyCode::Enter | KeyCode::Char('e') => d.start_edit(fx),
         KeyCode::Char('v') => d.open_value(fx),
+        KeyCode::Char('t') => d.toggle_view(conn, fx),
         KeyCode::Char('+') | KeyCode::Insert => {
             d.add_row(fx);
             d.ensure_visible(g.grid);
@@ -1784,6 +1931,7 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
             Some(DBtn::Next) => d.goto_page(conn, d.page + 1, fx),
             Some(DBtn::Reload) => d.reload(conn, fx),
             Some(DBtn::Filter) => d.open_filter(fx),
+            Some(DBtn::Structure) => d.toggle_view(conn, fx),
             Some(DBtn::Add) => {
                 d.add_row(fx);
                 d.ensure_visible(g.grid);
@@ -1824,6 +1972,38 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
         d.cur = (r, c);
         if double && same {
             d.start_edit(fx);
+        }
+    }
+    None
+}
+
+/// Handles a click in the structure view; the buttons that open a form are the workspace's, so they are returned.
+fn structure_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn: &str, fx: &mut Fx) -> Option<StAct> {
+    let g = data_geo(content);
+    let (one, two) = structure_buttons(&g);
+    if contains(g.tb1, x, y) {
+        match hit(&one, x, y) {
+            Some(StBtn::Data) => d.toggle_view(conn, fx),
+            Some(StBtn::Reload) => d.request_structure(conn, fx),
+            _ => {}
+        }
+    } else if contains(g.tb2, x, y) {
+        return match hit(&two, x, y) {
+            Some(StBtn::Add) => Some(StAct::Add),
+            Some(StBtn::Rename) => Some(StAct::Rename),
+            Some(StBtn::Change) => Some(StAct::Alter),
+            Some(StBtn::Drop) => Some(StAct::Drop),
+            Some(StBtn::Table) => Some(StAct::Menu),
+            _ => None,
+        };
+    } else if contains(g.grid, x, y) && y > g.grid.y {
+        let row = d.st.off + (y - g.grid.y - 1) as usize;
+        if row < d.st.cols.len() {
+            let same = d.st.sel == row;
+            d.st.sel = row;
+            if double && same {
+                return Some(StAct::Alter);
+            }
         }
     }
     None

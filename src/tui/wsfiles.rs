@@ -31,6 +31,9 @@ impl FileEnv {
     }
 }
 
+/// Said when a job is asked for while a sync runs.
+pub const SYNC_RUNNING: &str = "A sync is running — wait for it to finish";
+
 /// A file read for an import or a restore, already parsed.
 #[derive(Debug)]
 pub enum Loaded {
@@ -39,15 +42,15 @@ pub enum Loaded {
     Sql { text: Arc<String>, count: usize, head: Vec<String> },
 }
 
-fn number(n: usize, one: &str, many: &str) -> String {
+pub(super) fn number(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", thousands(n as u64), if n == 1 { one } else { many })
 }
 
 impl Workspace {
     /// True (with a status message) while a file job runs.
-    fn job_running(&self, fx: &mut Fx) -> bool {
-        if self.job.is_some() {
-            fx.warn(BUSY);
+    pub(super) fn job_running(&self, fx: &mut Fx) -> bool {
+        if let Some(j) = &self.job {
+            fx.warn(if j.starts_with("Syncing") { SYNC_RUNNING } else { BUSY });
             true
         } else {
             false
@@ -55,7 +58,7 @@ impl Workspace {
     }
 
     /// Lock or unlock every tab; tabs opened meanwhile start with the same state.
-    fn set_job(&mut self, job: Option<&str>) {
+    pub(super) fn set_job(&mut self, job: Option<&str>) {
         self.job = job.map(str::to_string);
         for t in &mut self.tabs {
             match t {
@@ -70,11 +73,11 @@ impl Workspace {
         self.set_job(None);
     }
 
-    fn open(&mut self, d: FileDlg, fx: &mut Fx) {
+    pub(super) fn open(&mut self, d: FileDlg, fx: &mut Fx) {
         fx.dialog = Some(Dialog::File(Box::new(d)));
     }
 
-    fn mysql(&self) -> bool {
+    pub(super) fn mysql(&self) -> bool {
         self.conn.conn.driver == "mysql"
     }
 
@@ -160,7 +163,7 @@ impl Workspace {
         }
     }
 
-    fn set_tables(&mut self, tables: Vec<TableEntry>) {
+    pub(super) fn set_tables(&mut self, tables: Vec<TableEntry>) {
         self.tables = tables;
         self.tsel = self.tsel.min(self.tables.len().saturating_sub(1));
         self.tscroll = self.tscroll.min(self.tsel);
@@ -189,6 +192,8 @@ impl Workspace {
             Out::Import(req) => self.start_import(req, false, fx),
             Out::Restore(sql) => self.start_restore(sql, false, fx),
             Out::Structure { entry, seq } => fx.actions.push(Action::Structure { gen, conn, entry, seq }),
+            // These are the app's: they need the saved connections or the dialog that asked.
+            Out::Sync { .. } | Out::Ddl(_) | Out::Table(..) => {}
         }
     }
 
@@ -210,7 +215,7 @@ impl Workspace {
 
     // ------------------------------------------------------------ answers
 
-    fn failed(&mut self, title: &str, e: CoreError, fx: &mut Fx) {
+    pub(super) fn failed(&mut self, title: &str, e: CoreError, fx: &mut Fx) {
         fx.dialog = Some(Dialog::Message { title: title.into(), lines: vec![e.message] });
     }
 
@@ -309,7 +314,7 @@ impl Workspace {
     }
 
     /// The result, plus the note about tabs that were not reloaded when there is one.
-    fn say_with_reload_note(&mut self, msg: String, fx: &mut Fx) {
+    pub(super) fn say_with_reload_note(&mut self, msg: String, fx: &mut Fx) {
         match fx.status.take() {
             Some((warn, _)) => fx.warn(format!("{msg} · {warn}")),
             None => fx.note(msg),
@@ -365,6 +370,9 @@ impl Workspace {
             "Importing…" => "import",
             "Backing" => "backup",
             "Restoring…" => "restore",
+            "Syncing:" | "Syncing…" => "sync",
+            "Previewing" => "SQL preview",
+            "Changing" => "structure change",
             _ => "file read",
         })
     }

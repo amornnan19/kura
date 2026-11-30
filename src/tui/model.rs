@@ -135,6 +135,138 @@ pub struct Structure {
     pub columns: Vec<Col>,
 }
 
+/// A column as `Core::table_structure` lists it.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct StructCol {
+    pub name: String,
+    #[serde(default)]
+    pub data_type: String,
+    #[serde(default)]
+    pub nullable: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub primary_key: bool,
+    /// MySQL `EXTRA` (`auto_increment`, `on update …`); empty on the other databases.
+    #[serde(default)]
+    pub extra: String,
+}
+
+/// The full columns of a table, for the structure view.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct StructureFull {
+    pub columns: Vec<StructCol>,
+}
+
+/// A column as the structure forms edit it; turned into `ops::ColumnDef` for `Core::ddl`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ColSpec {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub default: String,
+    pub primary_key: bool,
+}
+
+impl ColSpec {
+    fn to_def(&self) -> crate::ops::ColumnDef {
+        crate::ops::ColumnDef {
+            name: self.name.clone(),
+            data_type: self.data_type.clone(),
+            nullable: self.nullable,
+            default: self.default.clone(),
+            primary_key: self.primary_key,
+        }
+    }
+}
+
+/// One structure change, as `Core::ddl` takes it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DdlSpec {
+    AddColumn(ColSpec),
+    RenameColumn { from: String, to: String },
+    DropColumn(String),
+    AlterColumn { name: String, col: ColSpec },
+    RenameTable(String),
+    CreateTable { name: String, columns: Vec<ColSpec> },
+    DropTable,
+    TruncateTable,
+}
+
+impl DdlSpec {
+    pub fn to_op(&self) -> crate::ops::Ddl {
+        use crate::ops::Ddl;
+        match self {
+            DdlSpec::AddColumn(c) => Ddl::AddColumn { column: c.to_def() },
+            DdlSpec::RenameColumn { from, to } => Ddl::RenameColumn { from: from.clone(), to: to.clone() },
+            DdlSpec::DropColumn(n) => Ddl::DropColumn { name: n.clone() },
+            DdlSpec::AlterColumn { name, col } => Ddl::AlterColumn { name: name.clone(), column: col.to_def() },
+            DdlSpec::RenameTable(to) => Ddl::RenameTable { to: to.clone() },
+            DdlSpec::CreateTable { name, columns } => Ddl::CreateTable { name: name.clone(), columns: columns.iter().map(ColSpec::to_def).collect() },
+            DdlSpec::DropTable => Ddl::DropTable,
+            DdlSpec::TruncateTable => Ddl::TruncateTable,
+        }
+    }
+}
+
+/// A structure change on one table (or a new table): what is sent, previewed and confirmed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DdlReq {
+    /// The table changed; None for a new table.
+    pub entry: Option<TableEntry>,
+    pub schema: String,
+    pub ops: Vec<DdlSpec>,
+    /// What the status line says once it is done ("Added column x").
+    pub what: String,
+}
+
+/// What `Core::ddl` returns: the statements, and (once they ran) the tables as they are now.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct DdlDone {
+    #[serde(default)]
+    pub sql: Vec<String>,
+    #[serde(default)]
+    pub tables: Option<Vec<TableEntry>>,
+}
+
+/// A sync from the connection `source` into `target`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncReq {
+    pub source: String,
+    pub target: String,
+    pub target_name: String,
+    pub target_driver: String,
+    /// Empty = every table of the source.
+    pub tables: Vec<String>,
+    pub structure: bool,
+    pub data: bool,
+    pub drop: bool,
+}
+
+/// What `Core::sync` returns: the statements of a preview, or the counts of a run.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct SyncOut {
+    #[serde(default)]
+    pub sql: Vec<String>,
+    #[serde(default)]
+    pub tables: u64,
+    #[serde(default)]
+    pub statements: u64,
+    #[serde(default)]
+    pub ms: u64,
+}
+
+/// Which call of `Core::sync` a request is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SyncStep {
+    /// The statements, for the user to read.
+    Show,
+    /// The statements, to count them for the Safe Mode question.
+    Count,
+    /// The sync itself.
+    Run { confirmed: bool },
+}
+
 /// What an import or a restore returns: how much ran, and the tables as they are now.
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Ran {

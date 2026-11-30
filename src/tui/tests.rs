@@ -865,14 +865,19 @@ fn help_lists_keys_and_the_selection_note() {
     app.handle(ch('?'));
     assert!(app.help);
     let s = screen(&app);
-    assert!(s.contains("hold Shift") || s.contains("Shift (Option"), "{s}");
     assert!(s.contains("Ctrl+S"), "{s}");
+    // The list has outgrown one screen: the note sits at the end, a scroll away.
+    for _ in 0..40 {
+        app.handle(key(KeyCode::Down));
+    }
+    let s = screen(&app);
+    assert!(s.contains("hold Shift") || s.contains("Shift (Option"), "{s}");
     app.handle(ch('x'));
     assert!(!app.help);
     // on a small screen it scrolls to the note
     let mut app = new_app(60, 20);
     app.handle(ch('?'));
-    for _ in 0..40 {
+    for _ in 0..80 {
         app.handle(key(KeyCode::Down));
     }
     assert!(screen(&app).contains("terminals) while you drag"), "{}", screen(&app));
@@ -3863,4 +3868,1252 @@ async fn safe_mode_applies_to_import_and_restore_through_core() {
     send(&core, &mut app, ctrl('s')).await;
     assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Import failed" && lines[0].contains("read-only")), "{:?}", app.dialog);
     assert!(!ws(&app).tables.iter().any(|t| t.name == "zz2"));
+}
+
+// ---------------------------------------------------------------- sync
+
+fn tables_of_source() -> Vec<TableEntry> {
+    serde_json::from_value(json!([ { "schema": "", "name": "customers", "kind": "table" }, { "schema": "", "name": "orders", "kind": "table" } ])).unwrap()
+}
+
+/// The connections screen with Alpha, Beta (the given driver and Safe Mode) and Gamma.
+fn sync_list_app(w: u16, h: u16, beta_driver: &str, beta_safe: u8) -> App {
+    let mut app = App::new(Rect::new(0, 0, w, h));
+    let mut b = conn("b", "Beta", "production", "Work");
+    b["driver"] = json!(beta_driver);
+    b["safe_mode"] = json!(beta_safe);
+    app.on_msg(list(vec![conn("a", "Alpha", "local", ""), b, conn("c", "Gamma", "staging", "Work")], &["Work"]));
+    app
+}
+
+/// Alpha open on the workspace (Safe Mode `safe`), with Beta saved as `beta_driver` at level `beta_safe`.
+fn sync_ws_app(w: u16, h: u16, safe: u8, beta_driver: &str, beta_safe: u8) -> App {
+    let mut app = sync_list_app(w, h, beta_driver, beta_safe);
+    app.on_msg(Msg::Opened(Ok(opened(safe))));
+    app
+}
+
+fn sync_token(a: &[Action]) -> u64 {
+    match a {
+        [Action::SyncTables { token, .. }] | [Action::Sync { token, .. }] => *token,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Ctrl+Y and the answer with the tables: the sync form is open.
+fn open_sync_form(app: &mut App) {
+    let a = app.handle(ctrl('y'));
+    let token = sync_token(&a);
+    app.on_msg(Msg::SyncTables { token, res: Ok(tables_of_source()) });
+    assert!(matches!(&app.dialog, Some(Dialog::File(f)) if matches!(**f, FileDlg::Sync(_))), "{:?}", app.dialog);
+}
+
+fn sync_form(app: &App) -> &super::ddldlg::SyncDlg {
+    match file_dlg(app) {
+        FileDlg::Sync(d) => d,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn stmts(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("INSERT INTO t VALUES ({i})")).collect()
+}
+
+#[test]
+fn ctrl_y_reads_the_tables_and_opens_the_form_with_every_other_connection() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    let a = app.handle(ctrl('y'));
+    assert!(matches!(a.as_slice(), [Action::SyncTables { conn, .. }] if conn == "a"), "{a:?}");
+    assert!(ws(&app).job.as_deref().is_some_and(|j| j.starts_with("Syncing")), "{:?}", ws(&app).job);
+    assert!(app.sync_job.is_some());
+    // a second Ctrl+Y while it reads is refused
+    assert!(app.handle(ctrl('y')).is_empty());
+    let token = sync_token(&a);
+    app.on_msg(Msg::SyncTables { token, res: Ok(tables_of_source()) });
+    assert!(ws(&app).job.is_none() && app.sync_job.is_none());
+    let d = sync_form(&app);
+    // the source is not among the targets
+    assert_eq!(d.targets.iter().map(|t| t.conn.name.as_str()).collect::<Vec<_>>(), ["Beta", "Gamma"]);
+    let s = screen(&app);
+    for needle in ["Sync to another connection", "From Alpha", "Beta · postgres", "All tables and views", "customers", "Structure", "Replace tables that exist", "[Preview SQL]", "[Sync ^S]"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+}
+
+#[test]
+fn y_on_the_connections_screen_syncs_from_the_selected_connection() {
+    let mut app = sync_list_app(120, 40, "postgres", 0);
+    app.handle(key(KeyCode::Down));
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::SyncTables { conn, .. }] if conn == "b"), "{a:?}");
+    // the connections screen says what is going on
+    assert!(screen(&app).contains("Syncing: reading the tables"), "{}", screen(&app));
+    app.on_msg(Msg::SyncTables { token: sync_token(&a), res: Ok(tables_of_source()) });
+    let names: Vec<_> = sync_form(&app).targets.iter().map(|t| t.conn.name.clone()).collect();
+    assert_eq!(names, ["Alpha", "Gamma"]);
+    // the button does the same
+    let mut app = sync_list_app(120, 40, "postgres", 0);
+    let g = conn_geo(app.size);
+    let b = conn_buttons(g.bar).into_iter().find(|b| b.id == CBtn::Sync).expect("a Sync button");
+    let (x, y) = center(b.rect);
+    assert!(matches!(app.handle(down(x, y)).as_slice(), [Action::SyncTables { conn, .. }] if conn == "a"));
+    // with one saved connection there is nothing to sync to
+    let mut one = App::new(Rect::new(0, 0, 100, 30));
+    one.on_msg(list(vec![conn("a", "Alpha", "local", "")], &[]));
+    assert!(one.handle(ch('y')).is_empty());
+    assert!(status(&one).contains("second saved connection"), "{}", status(&one));
+}
+
+#[test]
+fn a_failed_table_read_is_shown_and_ends_the_job() {
+    let mut app = sync_ws_app(100, 30, 0, "postgres", 0);
+    let a = app.handle(ctrl('y'));
+    app.on_msg(Msg::SyncTables { token: sync_token(&a), res: Err(err("connection refused")) });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { lines, .. }) if lines[0].contains("refused")), "{:?}", app.dialog);
+    assert!(app.sync_job.is_none() && ws(&app).job.is_none());
+}
+
+#[test]
+fn an_answer_with_another_token_is_ignored() {
+    let mut app = sync_ws_app(100, 30, 0, "postgres", 0);
+    let a = app.handle(ctrl('y'));
+    let token = sync_token(&a);
+    app.on_msg(Msg::SyncTables { token: token + 1000, res: Ok(tables_of_source()) });
+    assert!(app.dialog.is_none() && app.sync_job.is_some());
+}
+
+#[test]
+fn preview_sql_shows_the_statements_and_closing_the_box_gives_the_form_back() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    // untick customers: the choice must survive the preview
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Down));
+    app.handle(ch(' '));
+    let a = app.handle(key(KeyCode::Enter));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, step: SyncStep::Show }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(req.tables, ["orders"], "only the table still ticked");
+    assert!(req.structure && req.data && req.drop && req.target == "b");
+    assert!(ws(&app).job.is_some(), "the tabs are locked while it reads");
+    // nothing but Esc works while it reads
+    assert!(app.handle(ctrl('s')).is_empty());
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Show, res: Ok(SyncOut { sql: vec!["DROP TABLE IF EXISTS \"orders\"".into(), "CREATE TABLE \"orders\" (id integer)".into()], ..Default::default() }) });
+    assert!(ws(&app).job.is_none());
+    match &app.dialog {
+        Some(Dialog::Value(v)) => {
+            assert!(v.read_only());
+            assert!(v.title.contains("2 statements") && v.title.contains("Beta"), "{}", v.title);
+            assert_eq!(v.text(), "DROP TABLE IF EXISTS \"orders\";\nCREATE TABLE \"orders\" (id integer);");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(screen(&app).contains("CREATE TABLE \"orders\""), "{}", screen(&app));
+    app.handle(key(KeyCode::Esc));
+    let d = sync_form(&app);
+    assert_eq!(d.checked, [false, true], "the form came back as it was left");
+    assert!(d.awaiting.is_none());
+}
+
+#[test]
+fn a_preview_error_is_written_into_the_form_and_a_late_one_is_dropped() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    let a = app.handle(key(KeyCode::Enter));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    app.on_msg(Msg::Synced { token, req: req.clone(), step: SyncStep::Show, res: Err(err("no such table: x")) });
+    assert!(screen(&app).contains("no such table: x"), "{}", screen(&app));
+    assert!(sync_form(&app).awaiting.is_none() && app.sync_job.is_none());
+    // Esc while a preview reads: its answer opens nothing
+    let a = app.handle(key(KeyCode::Enter));
+    let token = match a.as_slice() {
+        [Action::Sync { token, .. }] => *token,
+        other => panic!("{other:?}"),
+    };
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none());
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Show, res: Ok(SyncOut { sql: vec!["SELECT 1".into()], ..Default::default() }) });
+    assert!(app.dialog.is_none(), "{:?}", app.dialog);
+    assert!(app.sync_job.is_none() && ws(&app).job.is_none());
+}
+
+#[test]
+fn the_form_needs_a_table_and_something_to_copy() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    // untick "all": nothing is ticked
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch(' '));
+    assert!(app.handle(ctrl('s')).is_empty());
+    assert!(screen(&app).contains("Tick at least one table"), "{}", screen(&app));
+    app.handle(ch(' '));
+    // untick structure and data
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch(' '));
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch(' '));
+    assert!(app.handle(ctrl('s')).is_empty());
+    assert!(screen(&app).contains("Tick structure, data or both"), "{}", screen(&app));
+}
+
+#[test]
+fn ctrl_s_runs_the_sync_and_the_status_has_the_counts() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    // a table is open, so the lock on the tabs can be seen
+    app.handle(key(KeyCode::Enter));
+    open_sync_form(&mut app);
+    // choose the second target, Gamma
+    app.handle(key(KeyCode::Right));
+    let a = app.handle(ctrl('s'));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, step: SyncStep::Run { confirmed: false } }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((req.source.as_str(), req.target.as_str()), ("a", "c"));
+    assert_eq!(req.tables, ["customers", "orders"], "every table ticked is sent by name");
+    assert!(app.dialog.is_none(), "the form closes when the sync starts");
+    assert!(data(&app).locked && ws(&app).job.as_deref().is_some_and(|j| j.starts_with("Syncing…")));
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Ok(SyncOut { tables: 2, statements: 31, ms: 12, ..Default::default() }) });
+    assert_eq!(status(&app), "Synced 2 tables to Gamma · 31 statements · 12 ms");
+    assert!(!data(&app).locked && app.sync_job.is_none());
+}
+
+#[test]
+fn the_safe_mode_question_counts_the_real_statements_and_names_the_target() {
+    // the source has Safe Mode off, the target asks
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 1);
+    open_sync_form(&mut app);
+    assert!(screen(&app).contains("Safe Mode on the target: asks before changes"), "{}", screen(&app));
+    let a = app.handle(ctrl('s'));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    // Core lists twenty statements at most: twenty may mean more, so they are counted
+    let run = SyncStep::Run { confirmed: false };
+    let a = app.on_msg(Msg::Synced { token, req: req.clone(), step: run, res: Err(CoreError { message: "Safe Mode: confirm".into(), needs_confirm: Some(stmts(20)) }) });
+    let (token, count_req) = match a.as_slice() {
+        [Action::Sync { token, req, step: SyncStep::Count }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert!(app.dialog.is_none() && ws(&app).job.is_some());
+    app.on_msg(Msg::Synced { token, req: count_req, step: SyncStep::Count, res: Ok(SyncOut { sql: stmts(57), ..Default::default() }) });
+    match &app.dialog {
+        Some(Dialog::Review { conn, statements, yes, then: Then::Sync(r), head, .. }) => {
+            assert_eq!(conn, "Beta", "the question is about the target");
+            assert_eq!(yes, "Sync");
+            assert!(Arc::ptr_eq(r, &req));
+            let head = head.as_deref().unwrap();
+            assert!(head.contains("57 statements will run on Beta") && head.contains("the first 20 are listed"), "{head}");
+            assert_eq!(statements.len(), 21);
+            assert_eq!(statements[20], "… and 37 more not shown");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(ws(&app).job.is_none());
+    // Enter does not run it; y sends the same request confirmed
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Sync { req: r, step: SyncStep::Run { confirmed: true }, .. }] if Arc::ptr_eq(r, &req)), "{a:?}");
+}
+
+#[test]
+fn a_short_question_needs_no_count_and_says_how_many() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 1);
+    open_sync_form(&mut app);
+    let a = app.handle(ctrl('s'));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    let a = app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Err(CoreError { message: "Safe Mode: confirm".into(), needs_confirm: Some(stmts(3)) }) });
+    assert!(a.is_empty(), "{a:?}");
+    match &app.dialog {
+        Some(Dialog::Review { statements, head, .. }) => {
+            assert_eq!(statements.len(), 3);
+            let head = head.as_deref().unwrap();
+            assert!(head.contains("3 statements will run on Beta:") && !head.contains("first"), "{head}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_read_only_target_refuses_and_a_read_only_source_does_not() {
+    // the source is read-only (level 2); the target is off: the sync is sent, Core decides
+    let mut app = sync_ws_app(120, 40, 2, "postgres", 0);
+    open_sync_form(&mut app);
+    let a = app.handle(ctrl('s'));
+    assert!(matches!(a.as_slice(), [Action::Sync { step: SyncStep::Run { confirmed: false }, .. }]), "{a:?}");
+    // the target is read-only (level 2): its refusal is shown
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 2);
+    open_sync_form(&mut app);
+    assert!(screen(&app).contains("read-only"), "{}", screen(&app));
+    let a = app.handle(ctrl('s'));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Err(err("Safe Mode: \"Beta\" is read-only. Turn Safe Mode off to change data or structure.")) });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Sync failed" && lines[0].contains("\"Beta\" is read-only")), "{:?}", app.dialog);
+    assert!(app.sync_job.is_none() && ws(&app).job.is_none());
+}
+
+#[test]
+fn a_mysql_target_carries_the_ddl_note_in_the_form_and_the_question() {
+    let mut app = sync_ws_app(120, 40, 0, "mysql", 1);
+    open_sync_form(&mut app);
+    assert!(screen(&app).contains("MySQL saves"), "{}", screen(&app));
+    let a = app.handle(ctrl('s'));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Err(CoreError { message: "Safe Mode: confirm".into(), needs_confirm: Some(stmts(2)) }) });
+    let s = screen(&app);
+    assert!(s.contains("MySQL saves") && s.contains("2 statements will run on Beta"), "{s}");
+    // a Postgres target has no such note
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    assert!(!screen(&app).contains("MySQL saves"), "{}", screen(&app));
+}
+
+#[test]
+fn leaving_while_a_sync_runs_asks_and_only_y_agrees() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    app.handle(ctrl('s'));
+    // quit asks, and Enter does not agree
+    assert!(app.handle(ctrl('c')).is_empty());
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { lines, then: Then::QuitJob, .. }) if lines[0].contains("A sync is still running")), "{:?}", app.dialog);
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(app.dialog.is_some());
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Quit]));
+    // disconnecting asks too
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    app.handle(ctrl('s'));
+    app.handle(key(KeyCode::F(3)));
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { then: Then::DisconnectJob, .. })), "{:?}", app.dialog);
+    // and so does q on the connections screen, where no workspace holds the job
+    let mut app = sync_list_app(100, 30, "postgres", 0);
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::SyncTables { .. }]));
+    app.handle(ch('q'));
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { then: Then::QuitJob, lines, .. }) if lines[0].contains("sync")), "{:?}", app.dialog);
+}
+
+#[test]
+fn an_answer_after_leaving_the_workspace_does_not_unlock_the_next_one() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    open_sync_form(&mut app);
+    let a = app.handle(ctrl('s'));
+    let (token, req) = match a.as_slice() {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    };
+    app.handle(key(KeyCode::F(3)));
+    app.handle(ch('y'));
+    assert_eq!(app.screen, Screen::Connections);
+    app.on_msg(Msg::Opened(Ok(opened(0))));
+    // a file job on the new workspace
+    app.ws.as_mut().unwrap().job = Some("Exporting… (Esc does not cancel)".into());
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Ok(SyncOut { tables: 1, statements: 2, ms: 1, ..Default::default() }) });
+    assert!(ws(&app).job.is_some(), "the new workspace's own job is not the sync's to end");
+    assert!(status(&app).starts_with("Synced 1 table to Beta"), "{}", status(&app));
+}
+
+#[test]
+fn ctrl_y_in_the_sql_editor_is_the_editors_and_the_top_bar_has_a_sync_button() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    app.handle(ch('n'));
+    assert!(app.handle(ctrl('y')).is_empty(), "Ctrl+Y is the editor's yank while typing");
+    // the button on a wide bar
+    let g = geo(app.size, None);
+    let b = top_buttons(g.top, "Safe: off").into_iter().find(|b| b.id == TopBtn::Sync).expect("a Sync button on a wide bar");
+    let (x, y) = center(b.rect);
+    let a = app.handle(down(x, y));
+    assert!(matches!(a.as_slice(), [Action::SyncTables { conn, .. }] if conn == "a"), "{a:?}");
+    // a narrow bar leaves it out (the key still works)
+    assert!(top_buttons(Rect::new(0, 0, 80, 1), "Safe: off").iter().all(|b| b.id != TopBtn::Sync));
+}
+
+// ---------------------------------------------------------------- structure
+
+fn struct_cols() -> Vec<StructCol> {
+    serde_json::from_value(json!([
+        { "name": "id", "data_type": "INTEGER", "nullable": false, "default": null, "primary_key": true },
+        { "name": "name", "data_type": "TEXT", "nullable": true, "default": null, "primary_key": false },
+        { "name": "city", "data_type": "TEXT", "nullable": true, "default": "'Osaka'", "primary_key": false }
+    ]))
+    .unwrap()
+}
+
+fn columns_answer(app: &mut App, seq: u64) -> Vec<Action> {
+    let (gen, tab) = (ws(app).gen, tid(app));
+    app.on_msg(Msg::Columns { gen, tab, seq, res: Ok(struct_cols()) })
+}
+
+/// The customers table open on the structure view, with its columns read.
+fn structure_app(w: u16, h: u16, safe: u8) -> App {
+    let (mut app, _) = files_app(w, h, safe);
+    let a = app.handle(ch('t'));
+    assert!(matches!(a.as_slice(), [Action::Columns { seq: 1, .. }]), "{a:?}");
+    columns_answer(&mut app, 1);
+    app
+}
+
+fn ddl_msg(app: &App, form: Option<u64>, req: Arc<DdlReq>, preview: bool, res: Result<DdlDone, CoreError>) -> Msg {
+    Msg::Ddl { gen: ws(app).gen, form, req, preview, res }
+}
+
+fn done(sql: &[&str]) -> DdlDone {
+    DdlDone { sql: sql.iter().map(|s| s.to_string()).collect(), tables: None }
+}
+
+/// The preview a form (or a question) asked for: (form id, request).
+fn preview_of(a: &[Action]) -> (Option<u64>, Arc<DdlReq>) {
+    match a {
+        [Action::Ddl { preview: true, confirmed: false, form, req, .. }] => (*form, req.clone()),
+        other => panic!("expected one preview, got {other:?}"),
+    }
+}
+
+/// Answer a preview and run it with `y`; returns the actions of the run.
+fn preview_and_run(app: &mut App, a: &[Action], sql: &[&str]) -> Vec<Action> {
+    let (form, req) = preview_of(a);
+    let m = ddl_msg(app, form, req, true, Ok(done(sql)));
+    app.on_msg(m);
+    assert!(matches!(&app.dialog, Some(Dialog::Review { then: Then::Ddl { .. }, .. })), "{:?}", app.dialog);
+    app.handle(ch('y'))
+}
+
+#[test]
+fn t_swaps_between_the_rows_and_the_columns_and_lists_name_type_null_default_and_key() {
+    let mut app = structure_app(120, 40, 0);
+    assert_eq!(data(&app).view, TabView::Structure);
+    let s = screen(&app);
+    for needle in ["column", "type", "null", "default", "key", "id", "INTEGER", "NO", "PK", "'Osaka'", "customers · table · 3 columns", "[Data t]", "[+ Column a]", "[Table m]"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    // the rows are not on screen, and t goes back to them without another read
+    assert!(!s.contains("Somchai"), "{s}");
+    assert!(app.handle(ch('t')).is_empty());
+    assert_eq!(data(&app).view, TabView::Data);
+    assert!(screen(&app).contains("Somchai"));
+    // t again reads the columns again
+    assert!(matches!(app.handle(ch('t')).as_slice(), [Action::Columns { seq: 2, .. }]));
+    // an older answer is dropped
+    let (gen, tab) = (ws(&app).gen, tid(&app));
+    app.on_msg(Msg::Columns { gen, tab, seq: 1, res: Err(err("old")) });
+    assert!(data(&app).st.error.is_none());
+    // the [Structure] button does the same from the data view
+    app.handle(ch('t'));
+    let g = data_geo(geo_of(&app).content);
+    let (one, _) = data_buttons(&g, 0);
+    let b = one.iter().find(|b| b.id == DBtn::Structure).expect("a [Structure] button");
+    let (x, y) = center(b.rect);
+    assert!(matches!(app.handle(down(x, y)).as_slice(), [Action::Columns { .. }]));
+    assert_eq!(data(&app).view, TabView::Structure);
+}
+
+#[test]
+fn the_structure_view_fits_a_small_terminal_and_keeps_t_and_the_buttons() {
+    let mut app = structure_app(60, 20, 0);
+    let s = screen(&app);
+    for needle in ["id", "INTEGER", "PK", "[Data t]", "[+ Col]"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    app.handle(key(KeyCode::Down));
+    assert_eq!(data(&app).st.sel, 1);
+    app.handle(key(KeyCode::End));
+    assert_eq!(data(&app).st.sel, 2);
+    app.handle(key(KeyCode::Home));
+    assert_eq!(data(&app).st.sel, 0);
+}
+
+#[test]
+fn adding_a_column_previews_first_then_runs_only_after_y() {
+    let mut app = structure_app(120, 40, 0);
+    app.handle(ch('a'));
+    assert!(screen(&app).contains("Add column"), "{}", screen(&app));
+    type_text(&mut app, "email");
+    let a = app.handle(key(KeyCode::Enter));
+    // the first call is a preview, with the form waiting for it, and nothing is changed yet
+    let (form, req) = preview_of(&a);
+    assert!(form.is_some());
+    assert_eq!(req.ops, [DdlSpec::AddColumn(ColSpec { name: "email".into(), data_type: "TEXT".into(), nullable: true, default: String::new(), primary_key: false })]);
+    assert!(ws(&app).job.as_deref().is_some_and(|j| j.starts_with("Previewing")));
+    // while it waits only Esc works
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    app.on_msg(ddl_msg(&app, form, req.clone(), true, Ok(done(&["ALTER TABLE \"customers\" ADD COLUMN \"email\" TEXT"]))));
+    // the SQL is shown, under a plain heading at level 0
+    match &app.dialog {
+        Some(Dialog::Review { statements, yes, head, then: Then::Ddl { confirmed, .. }, .. }) => {
+            assert!(statements[0].contains("ADD COLUMN \"email\""));
+            assert_eq!(yes, "Run");
+            assert_eq!(head.as_deref(), Some("1 statement will run on Alpha:"));
+            assert!(!confirmed);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(ws(&app).job.is_none());
+    // Enter does not run it; y does, unconfirmed (Safe Mode is Core's to ask)
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Ddl { preview: false, confirmed: false, form: None, .. }]), "{a:?}");
+    assert!(data(&app).locked, "the tabs are locked while it runs");
+    // it ran: the tables and both views of the tab are read again
+    let mut tables = ws(&app).tables.clone();
+    tables.push(TableEntry { schema: String::new(), name: "extra".into(), kind: "table".into() });
+    let a = app.on_msg(ddl_msg(&app, None, req, false, Ok(DdlDone { sql: vec!["ALTER TABLE …".into()], tables: Some(tables) })));
+    assert_eq!(status(&app), "Added column email · 1 statement");
+    assert!(a.iter().any(|x| matches!(x, Action::LoadPage { .. })) && a.iter().any(|x| matches!(x, Action::Columns { .. })), "{a:?}");
+    assert_eq!(ws(&app).tables.len(), 4);
+    assert!(!data(&app).locked && ws(&app).job.is_none());
+}
+
+#[test]
+fn a_form_without_a_name_is_refused_before_any_call() {
+    let mut app = structure_app(120, 40, 0);
+    app.handle(ch('a'));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Type a column name"), "{}", screen(&app));
+    // rename to the same name
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('r'));
+    assert!(screen(&app).contains("Rename column"), "{}", screen(&app));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Type a different name"), "{}", screen(&app));
+}
+
+#[test]
+fn renaming_and_changing_a_column_build_their_requests() {
+    let mut app = structure_app(120, 40, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(ch('r'));
+    type_text(&mut app, "2");
+    let (form, req) = preview_of(&app.handle(key(KeyCode::Enter)));
+    assert_eq!(req.ops, [DdlSpec::RenameColumn { from: "name".into(), to: "name2".into() }]);
+    // Esc closes the form; the preview that comes back after it is dropped and frees the tabs
+    app.handle(key(KeyCode::Esc));
+    app.on_msg(ddl_msg(&app, form, req, true, Ok(done(&["x"]))));
+    assert!(app.dialog.is_none() && ws(&app).job.is_none());
+    // Enter on a column opens the change form with what it has now
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    let s = screen(&app);
+    assert!(s.contains("Change column") && s.contains("Column city of customers") && s.contains("'Osaka'"), "{s}");
+    // untick NULL, keep the rest
+    app.handle(key(KeyCode::Down));
+    app.handle(ch(' '));
+    let (_, req) = preview_of(&app.handle(key(KeyCode::Enter)));
+    assert_eq!(req.ops, [DdlSpec::AlterColumn { name: "city".into(), col: ColSpec { name: "city".into(), data_type: "TEXT".into(), nullable: false, default: "'Osaka'".into(), primary_key: false } }]);
+}
+
+#[test]
+fn a_refused_preview_is_shown_in_the_form_which_stays_open() {
+    let mut app = structure_app(120, 40, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(ch('e'));
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    app.on_msg(ddl_msg(&app, form, req, true, Err(err("SQLite can't change a column's type, NULL rule or default in place. Add a new column, copy the data with a query, then drop the old one."))));
+    assert!(matches!(&app.dialog, Some(Dialog::File(_))), "{:?}", app.dialog);
+    assert!(screen(&app).contains("SQLite can't change a column"), "{}", screen(&app));
+    assert!(ws(&app).job.is_none());
+    assert!(file_dlg(&app).awaiting().is_none());
+    // and it can be sent again
+    assert!(matches!(app.handle(key(KeyCode::Enter)).as_slice(), [Action::Ddl { preview: true, .. }]));
+}
+
+#[test]
+fn a_preview_that_comes_back_after_esc_opens_nothing() {
+    let mut app = structure_app(120, 40, 0);
+    app.handle(ch('a'));
+    type_text(&mut app, "x");
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none());
+    app.on_msg(ddl_msg(&app, form, req, true, Ok(done(&["ALTER TABLE t ADD COLUMN x TEXT"]))));
+    assert!(app.dialog.is_none(), "{:?}", app.dialog);
+    assert!(ws(&app).job.is_none());
+}
+
+#[test]
+fn safe_mode_level_one_reads_the_statements_once_and_a_stale_level_is_asked_by_core() {
+    // level 1 known: the SQL list is Safe Mode's question, and yes sends it confirmed
+    let mut app = structure_app(120, 40, 1);
+    app.handle(ch('a'));
+    type_text(&mut app, "email");
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    app.on_msg(ddl_msg(&app, form, req.clone(), true, Ok(done(&["ALTER TABLE \"customers\" ADD COLUMN \"email\" TEXT"]))));
+    match &app.dialog {
+        Some(Dialog::Review { head: None, then: Then::Ddl { confirmed: true, .. }, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(screen(&app).contains("Safe Mode asks before changes. 1 statement will run on Alpha"), "{}", screen(&app));
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Ddl { preview: false, confirmed: true, .. }]), "{a:?}");
+    // the level was changed elsewhere (off here, ask there): Core asks with its own list
+    let mut app = structure_app(120, 40, 0);
+    app.handle(ch('a'));
+    type_text(&mut app, "email");
+    let a = app.handle(key(KeyCode::Enter));
+    let a = preview_and_run(&mut app, &a, &["ALTER TABLE t ADD COLUMN email TEXT"]);
+    let req = match a.as_slice() {
+        [Action::Ddl { preview: false, confirmed: false, req, .. }] => req.clone(),
+        other => panic!("{other:?}"),
+    };
+    app.on_msg(ddl_msg(&app, None, req, false, Err(confirm_err(&["ALTER TABLE t ADD COLUMN email TEXT"]))));
+    assert!(matches!(&app.dialog, Some(Dialog::Review { then: Then::Ddl { confirmed: true, .. }, .. })), "{:?}", app.dialog);
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Ddl { preview: false, confirmed: true, .. }]));
+}
+
+#[test]
+fn safe_mode_level_two_warns_in_the_list_and_core_refuses() {
+    let mut app = structure_app(120, 40, 2);
+    app.handle(ch('a'));
+    type_text(&mut app, "email");
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    app.on_msg(ddl_msg(&app, form, req.clone(), true, Ok(done(&["ALTER TABLE t ADD COLUMN email TEXT"]))));
+    assert!(screen(&app).contains("Safe Mode is read-only on Alpha: this will most likely be refused"), "{}", screen(&app));
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Ddl { preview: false, .. }]));
+    app.on_msg(ddl_msg(&app, None, req, false, Err(err("Safe Mode: \"Alpha\" is read-only. Turn Safe Mode off to change data or structure."))));
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Structure change failed" && lines[0].contains("read-only")), "{:?}", app.dialog);
+    assert!(ws(&app).job.is_none());
+}
+
+#[test]
+fn several_statements_on_mysql_carry_the_ddl_note() {
+    let (env, _) = file_env();
+    let mut app = new_app(120, 40);
+    app.set_env(env);
+    let mut o = opened(0);
+    o.connection.conn.driver = "mysql".into();
+    app.on_msg(Msg::Opened(Ok(o)));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(page_msg(&app, 1, customers_page()));
+    app.handle(ch('t'));
+    columns_answer(&mut app, 1);
+    app.handle(ch('a'));
+    type_text(&mut app, "x");
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    app.on_msg(ddl_msg(&app, form, req, true, Ok(done(&["ALTER TABLE a", "ALTER TABLE b"]))));
+    assert!(screen(&app).contains("MySQL saves structure changes"), "{}", screen(&app));
+}
+
+#[test]
+fn dropping_a_column_asks_and_then_previews() {
+    let mut app = structure_app(120, 40, 0);
+    app.handle(key(KeyCode::Down));
+    assert!(app.handle(ch('-')).is_empty(), "nothing is sent before the answer");
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { title, lines, then: Then::DdlAsk(_), .. }) if title == "Drop column" && lines[0].contains("\"name\"")), "{:?}", app.dialog);
+    // no
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none());
+    // yes: only now the SQL is asked for, without a form
+    app.handle(key(KeyCode::Delete));
+    let a = app.handle(ch('y'));
+    let (form, req) = preview_of(&a);
+    assert!(form.is_none());
+    assert_eq!(req.ops, [DdlSpec::DropColumn("name".into())]);
+    app.on_msg(ddl_msg(&app, None, req, true, Ok(done(&["ALTER TABLE \"customers\" DROP COLUMN \"name\""]))));
+    assert!(matches!(&app.dialog, Some(Dialog::Review { yes, .. }) if yes == "Drop column"), "{:?}", app.dialog);
+}
+
+fn open_menu(app: &mut App) {
+    app.handle(ch('m'));
+    assert!(screen(app).contains("Rename table"), "{}", screen(app));
+}
+
+#[test]
+fn the_table_menu_renames_and_the_tab_follows_the_new_name() {
+    let mut app = structure_app(120, 40, 0);
+    open_menu(&mut app);
+    let s = screen(&app);
+    assert!(s.contains("Empty table") && s.contains("Drop table"), "{s}");
+    app.handle(ch('r'));
+    assert!(screen(&app).contains("Rename table") && screen(&app).contains("customers"), "{}", screen(&app));
+    app.handle(ch('2'));
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    assert_eq!(req.ops, [DdlSpec::RenameTable("customers2".into())]);
+    app.on_msg(ddl_msg(&app, form, req.clone(), true, Ok(done(&["ALTER TABLE \"customers\" RENAME TO \"customers2\""]))));
+    app.handle(ch('y'));
+    let tables = vec![TableEntry { schema: String::new(), name: "customers2".into(), kind: "table".into() }];
+    let a = app.on_msg(ddl_msg(&app, None, req, false, Ok(DdlDone { sql: vec!["x".into()], tables: Some(tables) })));
+    assert_eq!(data(&app).entry.name, "customers2");
+    assert_eq!(ws(&app).tab().unwrap().title(), "customers2");
+    assert!(a.iter().any(|x| matches!(x, Action::LoadPage { entry, .. } if entry.name == "customers2")), "{a:?}");
+    assert_eq!(ws(&app).tables.len(), 1);
+}
+
+#[test]
+fn emptying_a_table_asks_then_previews_then_reloads_the_rows() {
+    let mut app = structure_app(120, 40, 0);
+    open_menu(&mut app);
+    assert!(app.handle(ch('e')).is_empty());
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { title, then: Then::DdlAsk(r), .. }) if title == "Empty table" && r.ops == [DdlSpec::TruncateTable]), "{:?}", app.dialog);
+    let a = app.handle(ch('y'));
+    let a = preview_and_run(&mut app, &a, &["DELETE FROM \"customers\""]);
+    let req = match a.as_slice() {
+        [Action::Ddl { preview: false, req, .. }] => req.clone(),
+        other => panic!("{other:?}"),
+    };
+    let tables = ws(&app).tables.clone();
+    let a = app.on_msg(ddl_msg(&app, None, req, false, Ok(DdlDone { sql: vec!["x".into()], tables: Some(tables) })));
+    assert_eq!(status(&app), "Emptied table customers · 1 statement");
+    assert!(a.iter().any(|x| matches!(x, Action::LoadPage { page: 0, .. })), "{a:?}");
+    assert_eq!(ws(&app).tabs.len(), 1);
+}
+
+#[test]
+fn dropping_a_table_asks_first_and_closes_its_tab() {
+    let mut app = structure_app(120, 40, 0);
+    open_menu(&mut app);
+    // d only asks: no call, and the table is still open
+    assert!(app.handle(ch('d')).is_empty());
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { title, lines, then: Then::DdlAsk(r), .. }) if title == "Drop table" && lines[0].contains("can't be undone") && r.ops == [DdlSpec::DropTable]), "{:?}", app.dialog);
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none() && ws(&app).tabs.len() == 1);
+    // yes: preview, review, run
+    open_menu(&mut app);
+    app.handle(ch('d'));
+    let a = app.handle(ch('y'));
+    let a = preview_and_run(&mut app, &a, &["DROP TABLE \"customers\""]);
+    let req = match a.as_slice() {
+        [Action::Ddl { preview: false, req, .. }] => req.clone(),
+        other => panic!("{other:?}"),
+    };
+    let tables: Vec<TableEntry> = ws(&app).tables.iter().filter(|t| t.name != "customers").cloned().collect();
+    app.on_msg(ddl_msg(&app, None, req, false, Ok(DdlDone { sql: vec!["x".into()], tables: Some(tables) })));
+    assert!(ws(&app).tabs.is_empty(), "the tab of the dropped table is closed");
+    assert_eq!(ws(&app).tables.len(), 2);
+    assert_eq!(status(&app), "Dropped table customers · 1 statement");
+}
+
+#[test]
+fn a_new_table_form_builds_the_column_list_and_opens_the_table_on_its_structure() {
+    let mut app = structure_app(120, 40, 0);
+    // on the tables pane: c
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch('c'));
+    let s = screen(&app);
+    for needle in ["New table", "Table", "id  INTEGER  NOT NULL  PK", "name  TEXT", "Column", "Type", "Allows NULL", "Primary key"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    type_text(&mut app, "notes");
+    // add a column: Tab to the list, + adds after the current one and the next Tab edits it
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch('+'));
+    app.handle(key(KeyCode::Tab));
+    type_text(&mut app, "body");
+    let a = app.handle(key(KeyCode::Enter));
+    let (form, req) = preview_of(&a);
+    match req.ops.as_slice() {
+        [DdlSpec::CreateTable { name, columns }] => {
+            assert_eq!(name, "notes");
+            assert_eq!(columns.len(), 3);
+            assert_eq!((columns[0].name.as_str(), columns[0].primary_key, columns[0].nullable), ("id", true, false));
+            assert_eq!(columns[1].name, "body");
+            assert_eq!(columns[2].name, "name");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(req.entry.is_none());
+    app.on_msg(ddl_msg(&app, form, req.clone(), true, Ok(done(&["CREATE TABLE \"notes\" (…)"]))));
+    app.handle(ch('y'));
+    let mut tables = ws(&app).tables.clone();
+    tables.push(TableEntry { schema: String::new(), name: "notes".into(), kind: "table".into() });
+    let a = app.on_msg(ddl_msg(&app, None, req, false, Ok(DdlDone { sql: vec!["x".into()], tables: Some(tables) })));
+    assert_eq!(status(&app), "Created table notes · 1 statement");
+    assert_eq!(data(&app).entry.name, "notes");
+    assert_eq!(data(&app).view, TabView::Structure);
+    assert!(a.iter().any(|x| matches!(x, Action::Columns { entry, .. } if entry.name == "notes")), "{a:?}");
+}
+
+#[test]
+fn a_new_table_without_a_name_is_refused_and_the_plus_button_opens_the_form() {
+    let (mut app, _) = files_app(120, 40, 0);
+    let g = geo_of(&app);
+    let b = new_table_button(g.left).expect("a [+] button");
+    let (x, y) = center(b.rect);
+    app.handle(down(x, y));
+    assert!(screen(&app).contains("New table"), "{}", screen(&app));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Type a table name"), "{}", screen(&app));
+    // Ctrl+N adds a column, in the list - and - removes one
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Tab));
+    // the narrow pane still has a [+] (60 wide)
+    let (app60, _) = files_app(60, 20, 0);
+    assert!(new_table_button(geo_of(&app60).left).is_some());
+}
+
+#[test]
+fn pending_edits_a_view_and_a_running_job_stop_structure_changes() {
+    // pending edits
+    let (mut app, _) = files_app(120, 40, 0);
+    edit_cell(&mut app, 0, 1, "Changed");
+    app.handle(ch('t'));
+    columns_answer(&mut app, 1);
+    assert!(app.handle(ch('a')).is_empty());
+    assert!(app.dialog.is_none());
+    assert!(status(&app).contains("Commit or discard the pending changes first"), "{}", status(&app));
+    // a view: its structure shows, its changes are refused
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::End));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(page_msg(&app, 1, customers_page()));
+    assert_eq!(data(&app).entry.kind, "view");
+    app.handle(ch('t'));
+    app.handle(ch('a'));
+    assert!(app.dialog.is_none());
+    assert!(status(&app).contains("A view's structure is not changed here"), "{}", status(&app));
+    // a job
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(ch('t'));
+    columns_answer(&mut app, 1);
+    app.ws.as_mut().unwrap().job = Some("Exporting… (Esc does not cancel)".into());
+    app.handle(ch('a'));
+    assert!(app.dialog.is_none());
+    assert!(status(&app).contains("Busy"), "{}", status(&app));
+}
+
+#[test]
+fn the_structure_buttons_and_a_double_click_open_the_forms() {
+    let mut app = structure_app(120, 40, 0);
+    let g = data_geo(geo_of(&app).content);
+    let (one, two) = structure_buttons(&g);
+    let click = |app: &mut App, r: Rect| app.handle(down(center(r).0, center(r).1));
+    let add = two.iter().find(|b| b.id == StBtn::Add).unwrap().rect;
+    click(&mut app, add);
+    assert!(screen(&app).contains("Add column"), "{}", screen(&app));
+    app.handle(key(KeyCode::Esc));
+    // a double click on a row changes it
+    let y = g.grid.y + 2;
+    app.handle(down(g.grid.x + 4, y));
+    assert_eq!(data(&app).st.sel, 1);
+    let mut now = Instant::now();
+    let a = app.handle_at(down(g.grid.x + 4, y), now);
+    now += Duration::from_millis(10);
+    assert!(a.is_empty());
+    app.handle_at(down(g.grid.x + 4, y), now);
+    assert!(screen(&app).contains("Change column"), "{}", screen(&app));
+    app.handle(key(KeyCode::Esc));
+    // Reload and Data buttons
+    let reload = one.iter().find(|b| b.id == StBtn::Reload).unwrap().rect;
+    assert!(matches!(click(&mut app, reload).as_slice(), [Action::Columns { .. }]));
+    let back = one.iter().find(|b| b.id == StBtn::Data).unwrap().rect;
+    click(&mut app, back);
+    assert_eq!(data(&app).view, TabView::Data);
+}
+
+#[test]
+fn the_new_dialogs_render_at_both_sizes() {
+    for (w, h) in [(120u16, 40u16), (60, 20), (40, 12)] {
+        // structure view, forms, menu, new table
+        let mut app = structure_app(w, h, 0);
+        let _ = screen(&app);
+        app.handle(ch('a'));
+        assert!(screen(&app).contains("Add column"), "{w}x{h}\n{}", screen(&app));
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Down));
+        app.handle(ch('r'));
+        assert!(screen(&app).contains("Rename column"), "{w}x{h}");
+        app.handle(key(KeyCode::Esc));
+        app.handle(ch('m'));
+        assert!(screen(&app).contains("Rename table"), "{w}x{h}");
+        app.handle(key(KeyCode::Esc));
+        app.handle(key(KeyCode::Tab));
+        app.handle(ch('c'));
+        assert!(screen(&app).contains("New table"), "{w}x{h}");
+        app.handle(key(KeyCode::Esc));
+        // a Review over a long list
+        app.handle(key(KeyCode::Tab));
+        // sync form, preview box, question
+        let mut app = sync_ws_app(w, h, 0, "mysql", 1);
+        open_sync_form(&mut app);
+        assert!(screen(&app).contains("Sync to another connection"), "{w}x{h}\n{}", screen(&app));
+        let a = app.handle(key(KeyCode::Enter));
+        let (token, req) = match a.as_slice() {
+            [Action::Sync { token, req, .. }] => (*token, req.clone()),
+            other => panic!("{other:?}"),
+        };
+        app.on_msg(Msg::Synced { token, req: req.clone(), step: SyncStep::Show, res: Ok(SyncOut { sql: stmts(30), ..Default::default() }) });
+        let _ = screen(&app);
+        app.handle(key(KeyCode::Esc));
+        let a = app.handle(ctrl('s'));
+        let token = sync_token_of_run(&a);
+        app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Err(CoreError { message: "Safe Mode: confirm".into(), needs_confirm: Some(stmts(5)) }) });
+        assert!(screen(&app).contains("5 statements"), "{w}x{h}\n{}", screen(&app));
+    }
+}
+
+fn sync_token_of_run(a: &[Action]) -> u64 {
+    match a {
+        [Action::Sync { token, step: SyncStep::Run { .. }, .. }] => *token,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn spec_to_sql_matches_what_core_writes_for_each_database() {
+    use crate::db::Dialect;
+    let col = ColSpec { name: "email".into(), data_type: "varchar(80)".into(), nullable: false, default: "'x'".into(), primary_key: false };
+    let ops = [DdlSpec::AddColumn(col.clone()).to_op(), DdlSpec::RenameColumn { from: "a".into(), to: "b".into() }.to_op(), DdlSpec::DropColumn("b".into()).to_op(), DdlSpec::AlterColumn { name: "email".into(), col: col.clone() }.to_op()];
+    let pg = crate::ops::ddl_to_sql(Dialect::Pg, "public", "t", &ops).unwrap();
+    assert_eq!(pg[0], "ALTER TABLE \"public\".\"t\" ADD COLUMN \"email\" varchar(80) NOT NULL DEFAULT 'x'");
+    assert!(pg.iter().any(|s| s.contains("ALTER COLUMN \"email\" TYPE varchar(80)")));
+    let my = crate::ops::ddl_to_sql(Dialect::My, "", "t", &ops).unwrap();
+    assert!(my.iter().any(|s| s.starts_with("ALTER TABLE `t` MODIFY COLUMN `email` varchar(80) NOT NULL DEFAULT 'x'")), "{my:?}");
+    // SQLite refuses to change a column in place, with Core's own message
+    let e = crate::ops::ddl_to_sql(Dialect::Sqlite, "", "t", &ops[3..]).unwrap_err().to_string();
+    assert!(e.contains("SQLite can't change a column"), "{e}");
+    let create = DdlSpec::CreateTable { name: "n".into(), columns: vec![ColSpec { name: "id".into(), data_type: "INTEGER".into(), nullable: false, default: String::new(), primary_key: true }] }.to_op();
+    assert_eq!(crate::ops::ddl_to_sql(Dialect::Sqlite, "", "", &[create]).unwrap()[0], "CREATE TABLE \"n\" (\"id\" INTEGER NOT NULL, PRIMARY KEY (\"id\"))");
+}
+
+// Sync and structure editing against a real Core on SQLite files.
+
+async fn count_rows(core: &Core, id: &str, table: &str) -> String {
+    let v = core.run_query(id, &format!("SELECT count(*) FROM {table}"), false).await.unwrap();
+    v["results"][0]["rows"][0][0].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn sync_copies_the_tables_to_another_connection_through_core() {
+    let (core, mut app, _home, dir) = files_core_app().await;
+    let source = app.list.items[0].conn.id.clone();
+    let mut ids = Vec::new();
+    for name in ["Target", "Locked"] {
+        let file = dir.join(format!("{name}.db"));
+        std::fs::File::create(&file).unwrap();
+        let c = crate::store::Connection { name: name.into(), driver: "sqlite".into(), file: file.to_string_lossy().into_owned(), tag: "local".into(), ..Default::default() };
+        let v = core.create_connection(c).await.unwrap();
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    // Ctrl+Y on the workspace: the form lists the two new connections, not the source
+    send(&core, &mut app, ctrl('y')).await;
+    let names: Vec<_> = sync_form(&app).targets.iter().map(|t| t.conn.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(sync_form(&app).targets.iter().all(|t| t.conn.id != source));
+    // a preview reads the SQL through Core and gives the form back
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    match &app.dialog {
+        Some(Dialog::Value(v)) => assert!(v.text().contains("CREATE TABLE") && v.text().contains("INSERT INTO"), "{}", v.text()),
+        other => panic!("{other:?}\n{}", screen(&app)),
+    }
+    app.handle(key(KeyCode::Esc));
+    // the first target by name
+    let target = sync_form(&app).target().unwrap().conn.id.clone();
+    let other = ids.iter().find(|i| **i != target).unwrap().clone();
+    send(&core, &mut app, ctrl('s')).await;
+    assert!(status(&app).starts_with("Synced 3 tables to "), "{} {:?}", status(&app), app.dialog);
+    assert_eq!(count_rows(&core, &target, "customers").await, "5");
+    assert_eq!(count_rows(&core, &target, "orders").await, "5");
+    // Safe Mode on the target: level 1 asks (about the target), level 2 refuses
+    core.set_safe_mode(&target, 1).await.unwrap();
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    send(&core, &mut app, ctrl('y')).await;
+    // make the target the one that asks
+    while sync_form(&app).target().unwrap().conn.id != target {
+        app.handle(key(KeyCode::Right));
+    }
+    send(&core, &mut app, ctrl('s')).await;
+    match &app.dialog {
+        Some(Dialog::Review { conn, then: Then::Sync(_), head, .. }) => {
+            assert_eq!(conn, &sync_form_name(&app, &target));
+            assert!(head.as_deref().unwrap().contains("statements will run on"), "{head:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    send(&core, &mut app, ch('y')).await;
+    assert!(status(&app).starts_with("Synced 3 tables to "), "{} {:?}", status(&app), app.dialog);
+    core.set_safe_mode(&other, 2).await.unwrap();
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    send(&core, &mut app, ctrl('y')).await;
+    while sync_form(&app).target().unwrap().conn.id != other {
+        app.handle(key(KeyCode::Right));
+    }
+    send(&core, &mut app, ctrl('s')).await;
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Sync failed" && lines[0].contains("is read-only")), "{:?}", app.dialog);
+    // nothing was written to the read-only target
+    assert!(core.tables(&other).await.unwrap()["tables"].as_array().unwrap().is_empty());
+}
+
+fn sync_form_name(app: &App, id: &str) -> String {
+    app.list.items.iter().find(|c| c.conn.id == id).unwrap().conn.name.clone()
+}
+
+#[tokio::test]
+async fn structure_changes_go_through_core_with_a_preview_first() {
+    let (core, mut app, _home, _dir) = files_core_app().await;
+    let id = app.list.items[0].conn.id.clone();
+    // customers is the second table, after the big_orders view
+    app.handle(key(KeyCode::Down));
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('t')).await;
+    let names = |app: &App| data(app).st.cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&app), ["id", "name", "email", "city", "created_at"]);
+    assert!(data(&app).st.cols[0].primary_key);
+    assert!(!data(&app).st.cols[1].nullable);
+    // add: the form's preview shows the SQL, y runs it
+    app.handle(ch('a'));
+    type_text(&mut app, "phone");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    assert!(screen(&app).contains("ADD COLUMN \"phone\" TEXT"), "{}", screen(&app));
+    assert_eq!(names(&app).len(), 5, "nothing changed before y");
+    send(&core, &mut app, ch('y')).await;
+    assert_eq!(status(&app), "Added column phone · 1 statement");
+    assert_eq!(names(&app).last().unwrap(), "phone");
+    // rename it
+    app.handle(key(KeyCode::End));
+    app.handle(ch('r'));
+    type_text(&mut app, "2");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert_eq!(names(&app).last().unwrap(), "phone2");
+    // SQLite cannot change a column: Core's message is in the form
+    app.handle(key(KeyCode::Enter));
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    assert!(screen(&app).contains("SQLite can't change a column"), "{}", screen(&app));
+    app.handle(key(KeyCode::Esc));
+    // drop it: asks, previews, runs
+    app.handle(ch('-'));
+    send(&core, &mut app, ch('y')).await;
+    assert!(screen(&app).contains("DROP COLUMN \"phone2\""), "{}", screen(&app));
+    send(&core, &mut app, ch('y')).await;
+    assert_eq!(names(&app), ["id", "name", "email", "city", "created_at"]);
+    // new table from the tables pane, then rename, empty, drop through the menu
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch('c'));
+    type_text(&mut app, "notes");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert!(ws(&app).tables.iter().any(|t| t.name == "notes"));
+    assert_eq!(data(&app).entry.name, "notes");
+    assert_eq!(names(&app), ["id", "name"]);
+    app.handle(ch('m'));
+    app.handle(ch('r'));
+    type_text(&mut app, "2");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert_eq!(data(&app).entry.name, "notes2");
+    assert!(ws(&app).tables.iter().any(|t| t.name == "notes2") && !ws(&app).tables.iter().any(|t| t.name == "notes"));
+    core.run_query(&id, "INSERT INTO notes2 (name) VALUES ('a'), ('b')", false).await.unwrap();
+    app.handle(ch('m'));
+    app.handle(ch('e'));
+    send(&core, &mut app, ch('y')).await;
+    send(&core, &mut app, ch('y')).await;
+    assert_eq!(count_rows(&core, &id, "notes2").await, "0");
+    app.handle(ch('m'));
+    app.handle(ch('d'));
+    send(&core, &mut app, ch('y')).await;
+    send(&core, &mut app, ch('y')).await;
+    assert!(!ws(&app).tables.iter().any(|t| t.name == "notes2"));
+    assert!(ws(&app).tabs.iter().all(|t| t.title() != "notes2"));
+}
+
+#[tokio::test]
+async fn structure_changes_follow_safe_mode_through_core() {
+    let (core, mut app, _home, _dir) = files_core_app().await;
+    let id = app.list.items[0].conn.id.clone();
+    app.handle(key(KeyCode::Down));
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('t')).await;
+    // level 1 (set elsewhere: the workspace still thinks 0): Core asks with its own list
+    core.set_safe_mode(&id, 1).await.unwrap();
+    app.handle(ch('a'));
+    type_text(&mut app, "phone");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert!(matches!(&app.dialog, Some(Dialog::Review { then: Then::Ddl { confirmed: true, .. }, head: None, .. })), "{:?}", app.dialog);
+    send(&core, &mut app, ch('y')).await;
+    assert_eq!(status(&app), "Added column phone · 1 statement");
+    // level 2: refused, nothing is added
+    core.set_safe_mode(&id, 2).await.unwrap();
+    app.handle(ch('a'));
+    type_text(&mut app, "fax");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Structure change failed" && lines[0].contains("read-only")), "{:?}", app.dialog);
+    assert!(data(&app).st.cols.iter().all(|c| c.name != "fax"));
+}
+
+// ---------------------------------------------------------------- review round: locks, quitting, defaults
+
+fn run_step(a: &[Action]) -> (u64, Arc<SyncReq>) {
+    match a {
+        [Action::Sync { token, req, .. }] => (*token, req.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_sync_never_locks_or_unlocks_a_job_that_is_not_its_own() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 1);
+    app.handle(key(KeyCode::Enter));
+    open_sync_form(&mut app);
+    let a = app.handle(ctrl('s'));
+    let (token, req) = run_step(&a);
+    // the sync holds the workspace; another job takes over its place meanwhile (the probe)
+    assert!(ws(&app).job.as_deref().is_some_and(|j| j.starts_with("Syncing…")));
+    app.ws.as_mut().unwrap().job = Some("Exporting… (Esc does not cancel)".into());
+    let a = app.on_msg(Msg::Synced { token, req, step: SyncStep::Run { confirmed: false }, res: Err(CoreError { message: "Safe Mode: confirm".into(), needs_confirm: Some(stmts(20)) }) });
+    // the count step starts, and does not touch the job that is there
+    let (token, req) = run_step(&a);
+    assert_eq!(ws(&app).job.as_deref(), Some("Exporting… (Esc does not cancel)"));
+    app.on_msg(Msg::Synced { token, req, step: SyncStep::Count, res: Ok(SyncOut { sql: stmts(30), ..Default::default() }) });
+    assert!(matches!(&app.dialog, Some(Dialog::Review { then: Then::Sync(_), .. })), "the Review still shows: {:?}", app.dialog);
+    assert_eq!(ws(&app).job.as_deref(), Some("Exporting… (Esc does not cancel)"), "the other job keeps its label and lock");
+    assert!(app.sync_job.is_none());
+}
+
+#[test]
+fn a_workspace_opened_during_a_sync_is_locked_and_refuses_jobs_with_the_sync_message() {
+    let mut app = sync_list_app(120, 40, "postgres", 0);
+    let a = app.handle(ch('y'));
+    let token = sync_token(&a);
+    app.on_msg(Msg::SyncTables { token, res: Ok(tables_of_source()) });
+    app.handle(key(KeyCode::Esc));
+    // a second sync step is running on the connections screen; connect meanwhile
+    let a = app.handle(ch('y'));
+    let token = sync_token(&a);
+    app.on_msg(Msg::Opened(Ok(opened(0))));
+    assert!(ws(&app).job.as_deref().is_some_and(|j| j.starts_with("Syncing")), "{:?}", ws(&app).job);
+    let a = app.handle(ctrl('b'));
+    assert!(a.is_empty() && status(&app) == "A sync is running — wait for it to finish", "{} {a:?}", status(&app));
+    // the answer ends the lock it put there
+    app.on_msg(Msg::SyncTables { token, res: Ok(tables_of_source()) });
+    assert!(ws(&app).job.is_none());
+}
+
+#[test]
+fn ctrl_c_in_a_value_box_asks_while_a_job_runs_and_only_y_quits() {
+    let mut app = long_workspace(120, 40, 0);
+    app.handle(ch('v'));
+    assert!(matches!(app.dialog, Some(Dialog::Value(_))));
+    app.ws.as_mut().unwrap().job = Some("Syncing… (Esc does not cancel)".into());
+    assert!(app.handle(ctrl('c')).is_empty(), "no quit without asking");
+    assert!(matches!(&app.dialog, Some(Dialog::Value(v)) if matches!(v.asking, Some(ValueAsk::QuitJob(_)))), "{:?}", app.dialog);
+    assert!(screen(&app).contains("A job is still running"), "{}", screen(&app));
+    // a second Ctrl+C is not a yes here; Enter keeps the box
+    assert!(app.handle(ctrl('c')).is_empty());
+    app.handle(key(KeyCode::Enter));
+    assert!(matches!(&app.dialog, Some(Dialog::Value(v)) if v.asking.is_none()));
+    app.handle(ctrl('c'));
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Quit]));
+    // with nothing running it quits at once, as before
+    let mut app = long_workspace(120, 40, 0);
+    app.handle(ch('v'));
+    assert!(matches!(app.handle(ctrl('c')).as_slice(), [Action::Quit]));
+}
+
+#[test]
+fn a_locked_tab_refuses_edits_values_and_the_view_toggle() {
+    let (mut app, _) = files_app(120, 40, 0);
+    app.ws.as_mut().unwrap().set_job(Some("Changing the structure… (Esc does not cancel)"));
+    for k in [key(KeyCode::Enter), ch('e'), ch('v'), ch('t')] {
+        assert!(app.handle(k).is_empty());
+        assert!(status(&app).starts_with("Busy"), "{}", status(&app));
+        assert!(app.dialog.is_none() && data(&app).editor.is_none() && data(&app).view == TabView::Data && data(&app).pending_edit.is_none());
+    }
+    app.ws.as_mut().unwrap().end_job();
+    // unlocked, the toggle works and closes an open filter line
+    app.handle(ch('f'));
+    assert!(data(&app).filter_edit.is_some());
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('f'));
+    let g = data_geo(geo_of(&app).content);
+    let (one, _) = data_buttons(&g, 0);
+    let b = one.iter().find(|b| b.id == DBtn::Structure).unwrap();
+    app.handle(down(center(b.rect).0, center(b.rect).1));
+    assert!(data(&app).filter_edit.is_none() && data(&app).view == TabView::Structure);
+}
+
+#[test]
+fn the_form_sends_every_name_and_marks_names_that_repeat_across_schemas() {
+    let mut app = sync_ws_app(120, 40, 0, "postgres", 0);
+    let a = app.handle(ctrl('y'));
+    let tables: Vec<TableEntry> = serde_json::from_value(json!([
+        { "schema": "public", "name": "items", "kind": "table" },
+        { "schema": "audit", "name": "items", "kind": "table" },
+        { "schema": "public", "name": "tags", "kind": "table" }
+    ]))
+    .unwrap();
+    app.on_msg(Msg::SyncTables { token: sync_token(&a), res: Ok(tables) });
+    let s = screen(&app);
+    assert!(s.contains("public.items") && s.contains("audit.items") && s.contains("public.tags"), "{s}");
+    assert!(!s.contains("synced together"), "all ticked: nothing is left out\n{s}");
+    // untick audit.items (list: all, public.items, audit.items, public.tags)
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(ch(' '));
+    assert!(screen(&app).contains("Tables named items in several schemas are synced together"), "{}", screen(&app));
+    let req = sync_form(&app).request().unwrap();
+    assert_eq!(req.tables, ["items", "tags"]);
+}
+
+#[test]
+fn the_connections_bar_keeps_its_buttons_whole_at_sixty_columns() {
+    let app = new_app(60, 20);
+    let s = render(&app);
+    let bar = &s[19];
+    assert!(bar.contains("[Sync y]") && bar.contains("[Quit q]"), "{bar}");
+    assert!(!bar.contains("? help"), "the hint would overwrite a button: {bar}");
+    let wide = new_app(120, 30);
+    assert!(render(&wide)[29].contains("? help"));
+}
+
+#[test]
+fn changing_a_mysql_column_with_auto_increment_or_on_update_is_refused() {
+    let (env, _) = file_env();
+    let mut app = new_app(120, 40);
+    app.set_env(env);
+    let mut o = opened(0);
+    o.connection.conn.driver = "mysql".into();
+    app.on_msg(Msg::Opened(Ok(o)));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(page_msg(&app, 1, customers_page()));
+    app.handle(ch('t'));
+    let cols: Vec<StructCol> = serde_json::from_value(json!([
+        { "name": "id", "data_type": "int", "nullable": false, "default": null, "primary_key": true, "extra": "auto_increment" },
+        { "name": "seen", "data_type": "timestamp", "nullable": true, "default": "CURRENT_TIMESTAMP", "primary_key": false, "extra": "DEFAULT_GENERATED on update CURRENT_TIMESTAMP" },
+        { "name": "label", "data_type": "varchar(20)", "nullable": true, "default": "'abc'", "primary_key": false, "extra": "" }
+    ]))
+    .unwrap();
+    let (gen, tab) = (ws(&app).gen, tid(&app));
+    app.on_msg(Msg::Columns { gen, tab, seq: 1, res: Ok(cols) });
+    for _ in 0..2 {
+        app.handle(key(KeyCode::Enter));
+        assert!(matches!(&app.dialog, Some(Dialog::Message { lines, .. }) if lines[0].contains("AUTO_INCREMENT/ON UPDATE")), "{:?}", app.dialog);
+        app.handle(key(KeyCode::Enter));
+        app.handle(key(KeyCode::Down));
+    }
+    // a plain column opens the form, with its quoted default as typed
+    app.handle(key(KeyCode::Enter));
+    assert!(screen(&app).contains("Change column") && screen(&app).contains("'abc'"), "{}", screen(&app));
 }

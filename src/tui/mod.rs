@@ -5,15 +5,18 @@
 //! file owns the terminal and runs each `Action` as a task whose answer comes back as a `Msg`.
 
 mod app;
+mod appsync;
+mod ddldlg;
 mod filedlg;
 mod files;
 mod model;
 mod ui;
 mod widgets;
 mod workspace;
+mod wsddl;
 mod wsfiles;
 
-use crate::core::{Core, CoreError, TableQuery};
+use crate::core::{Core, CoreError, SyncRequest, TableQuery};
 use crate::{db, ops};
 use app::{Action, App, Msg};
 use model::Written;
@@ -162,10 +165,36 @@ fn spawn_action(core: Arc<Core>, action: Action, tx: mpsc::UnboundedSender<Msg>)
     let gen = action.gen();
     // Nobody is waiting for a disconnect: if it panics there is nothing to report.
     let closing = matches!(action, Action::Disconnect(_));
+    // A sync is not tied to a workspace, so its failure goes to its own token.
+    let sync_token = match &action {
+        Action::SyncTables { token, .. } | Action::Sync { token, .. } => Some(*token),
+        _ => None,
+    };
+    let ddl_req = match &action {
+        Action::Ddl { req, preview, form, .. } => Some((req.clone(), *preview, *form)),
+        _ => None,
+    };
+    let sync_req = match &action {
+        Action::Sync { req, step, .. } => Some((req.clone(), *step)),
+        _ => None,
+    };
     tokio::spawn(async move {
         // A panic inside a task must not take the UI down; report it as an error instead.
         let task = tokio::spawn(async move { exec(&core, action).await });
-        let msg = task.await.unwrap_or_else(|_| if closing { Msg::Closed } else { Msg::Failed { gen, message: "Internal error while running that action".into() } });
+        let msg = task.await.unwrap_or_else(|_| {
+            let internal = || plain("Internal error while running that action");
+            match (sync_token, sync_req) {
+                (Some(token), Some((req, step))) => Msg::Synced { token, req, step, res: Err(internal()) },
+                (Some(token), None) => Msg::SyncTables { token, res: Err(internal()) },
+                // A change that panicked answers like one that failed: its form shows the error.
+                _ if ddl_req.is_some() => match (gen, ddl_req) {
+                    (Some(gen), Some((req, preview, form))) => Msg::Ddl { gen, form, req, preview, res: Err(internal()) },
+                    _ => Msg::Failed { gen, message: "Internal error while running that action".into() },
+                },
+                _ if closing => Msg::Closed,
+                _ => Msg::Failed { gen, message: "Internal error while running that action".into() },
+            }
+        });
         let _ = tx.send(msg);
     });
 }
@@ -240,6 +269,31 @@ async fn exec(core: &Core, action: Action) -> Msg {
         Action::Restore { gen, conn, sql, confirmed } => {
             let res = typed(core.restore(&conn, &sql, confirmed).await);
             Msg::Restored { gen, sql, res }
+        }
+        Action::SyncTables { token, conn } => Msg::SyncTables { token, res: typed::<model::TableList>(core.tables(&conn).await).map(|l| l.tables) },
+        Action::Sync { token, req, step } => {
+            let body = SyncRequest {
+                source: req.source.clone(),
+                target: req.target.clone(),
+                tables: req.tables.clone(),
+                structure: req.structure,
+                data: req.data,
+                drop: req.drop,
+                preview: !matches!(step, model::SyncStep::Run { .. }),
+                confirmed: matches!(step, model::SyncStep::Run { confirmed: true }),
+            };
+            let res = typed(core.sync(&body).await);
+            Msg::Synced { token, req, step, res }
+        }
+        Action::Columns { gen, conn, tab, seq, entry } => {
+            let res = typed::<model::StructureFull>(core.table_structure(&conn, &entry.schema, &entry.name).await).map(|s| s.columns);
+            Msg::Columns { gen, tab, seq, res }
+        }
+        Action::Ddl { gen, conn, req, preview, confirmed, form } => {
+            let ops: Vec<ops::Ddl> = req.ops.iter().map(model::DdlSpec::to_op).collect();
+            let table = req.entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+            let res = typed(core.ddl(&conn, &req.schema, &table, &ops, preview, confirmed).await);
+            Msg::Ddl { gen, form, req, preview, res }
         }
         Action::Structure { gen, conn, entry, seq } => {
             let table = entry.label();

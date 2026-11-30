@@ -115,7 +115,7 @@ fn draw_connections(f: &mut Frame, app: &App) {
     let l = &app.list;
     fill(f, Rect::new(0, 0, size.width, 1), Style::default().bg(MANTLE));
     put(f, 1, 0, "蔵 Kura", 20, Style::default().fg(MAUVE).bg(MANTLE).add_modifier(Modifier::BOLD));
-    let note = app.busy.as_ref().map(|b| (b.clone(), false)).or_else(|| app.status.clone());
+    let note = app.busy.as_ref().map(|b| (b.clone(), false)).or_else(|| app.sync_label().map(|l| (l.to_string(), false))).or_else(|| app.status.clone());
     if let Some((msg, err)) = note {
         let w = width(&msg).min(size.width.saturating_sub(14) as usize);
         let text = truncate(&msg, w);
@@ -169,9 +169,14 @@ fn draw_connections(f: &mut Frame, app: &App) {
             }
         }
     }
-    draw_buttons(f, &conn_buttons(g.bar), button());
+    let bar = conn_buttons(g.bar);
+    draw_buttons(f, &bar, button());
+    // The hint only where the buttons leave room for it.
     let hint = "? help";
-    put(f, size.width.saturating_sub(hint.len() as u16 + 1), g.bar.y, hint, hint.len(), dim());
+    let hint_x = size.width.saturating_sub(hint.len() as u16 + 1);
+    if bar.iter().all(|b| b.rect.x + b.rect.width < hint_x) {
+        put(f, hint_x, g.bar.y, hint, hint.len(), dim());
+    }
 }
 
 // ---------------------------------------------------------------- workspace
@@ -207,9 +212,11 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
     let focus_tables = ws.focus == Focus::Tables;
     let head_style = Style::default().fg(if focus_tables { BLUE } else { SUBTEXT }).bg(BASE).add_modifier(Modifier::BOLD);
     let import = import_button(g.left);
-    let head_room = import.as_ref().map_or(g.left.width.saturating_sub(1), |b| b.rect.x.saturating_sub(2)) as usize;
+    let plus = new_table_button(g.left);
+    let first = plus.as_ref().or(import.as_ref());
+    let head_room = first.map_or(g.left.width.saturating_sub(1), |b| b.rect.x.saturating_sub(2)) as usize;
     put(f, 1, g.left.y, &format!("Tables ({})", ws.tables.len()), head_room, head_style);
-    if let Some(b) = &import {
+    for b in plus.iter().chain(import.iter()) {
         put(f, b.rect.x, b.rect.y, &b.text, b.rect.width as usize, button());
     }
     for (i, t) in ws.tables.iter().skip(ws.tscroll).take(g.left.height.saturating_sub(1) as usize).enumerate() {
@@ -247,6 +254,7 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
 
     // content
     match ws.tab() {
+        Some(Tab::Data(d)) if d.view == TabView::Structure => draw_structure(f, g.content, d, ws.focus == Focus::Content),
         Some(Tab::Data(d)) => draw_data(f, g.content, d, ws.focus == Focus::Content),
         Some(Tab::Sql(s)) => draw_sql(f, g.content, s, ws.focus == Focus::Content, &c.driver),
         None => {
@@ -272,17 +280,22 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
 fn hints(ws: &Workspace, w: u16) -> String {
     let options: &[&str] = if ws.focus == Focus::Tables {
         &[
-            "Enter open · n SQL tab · ^T Safe Mode · d disconnect · ^O import · ^B backup · ^L restore · ? help",
-            "Enter open · n SQL tab · ^T Safe Mode · d disconnect · ? help",
-            "Enter open · n SQL · ^T safe · ? help",
+            "Enter open · c new table · n SQL tab · ^T Safe Mode · d disconnect · ^O import · ^B backup · ^L restore · ^Y sync · ? help",
+            "Enter open · c new table · n SQL tab · ^T Safe Mode · d disconnect · ? help",
+            "Enter open · c new · n SQL · ? help",
         ]
     } else {
         match ws.tab() {
             Some(Tab::Data(d)) if d.editor.is_some() => &["Enter apply · Esc cancel · Ctrl+N NULL · ^O big box · ^S commit", "Enter apply · Esc cancel · ^O big box", "Enter apply · Esc cancel"],
             Some(Tab::Data(d)) if d.filter_edit.is_some() => &["column op value [&& …] · Enter apply · Esc cancel", "Enter apply · Esc cancel"],
+            Some(Tab::Data(d)) if d.view == TabView::Structure => &[
+                "a add column · r rename · e or Enter change · - drop · m table menu · t data · R reload · ? help",
+                "a add · r rename · e change · - drop · m table · t data · ? help",
+                "a add · t data · ? help",
+            ],
             Some(Tab::Data(_)) => &[
-                "Enter edit · v value · + add · - del · u undo · o sort · f filter · [ ] page · ^S commit · ^Z discard · ^X export · ? help",
-                "Enter edit · v value · o sort · ^S commit · ? help",
+                "Enter edit · v value · + add · - del · u undo · o sort · f filter · [ ] page · t structure · m table · ^S commit · ^Z discard · ^X export · ? help",
+                "Enter edit · v value · o sort · t structure · ^S commit · ? help",
                 "^S commit · ? help",
             ],
             // In the editor `?` is text, so the hint names F1, and Ctrl+W belongs to the editor.
@@ -303,6 +316,40 @@ fn hints(ws: &Workspace, w: u16) -> String {
     options.iter().find(|o| width(o) <= room).unwrap_or(&options[options.len() - 1]).to_string()
 }
 
+/// The structure view: the columns of the table as a grid, one row picked.
+fn draw_structure(f: &mut Frame, content: Rect, d: &DataTab, focused: bool) {
+    let g = data_geo(content);
+    let (one, two) = structure_buttons(&g);
+    fill(f, g.tb1, Style::default().bg(BASE));
+    fill(f, g.tb2, Style::default().bg(BASE));
+    draw_buttons(f, &one, button());
+    draw_buttons(f, &two, button());
+    let st = &d.st;
+    if let Some(e) = &st.error {
+        put(f, g.grid.x + 1, g.grid.y + 1, &one_line(e), g.grid.width.saturating_sub(2) as usize, Style::default().fg(RED).bg(BASE));
+    } else if !st.loaded {
+        put(f, g.grid.x + 1, g.grid.y + 1, "Loading the columns…", 24, dim());
+    } else {
+        let headers: Vec<String> = StructState::HEADERS.iter().map(|h| (*h).to_string()).collect();
+        let rows = st.rows();
+        let widths = st.widths();
+        let sel = st.sel;
+        draw_grid(
+            f,
+            g.grid,
+            &Grid { headers: &headers, widths: &widths, col_off: 0, row_off: st.off, nrows: rows.len(), gutter: digits(rows.len()) + 1, sort: None, pk: &[] },
+            &|r, c| {
+                let st = if focused && sel == r { Style::default().fg(BASE).bg(BLUE) } else if sel == r { Style::default().fg(TEXT).bg(SURFACE0) } else { Style::default().fg(TEXT).bg(BASE) };
+                (rows[r][c].clone(), st)
+            },
+        );
+    }
+    fill(f, g.footer, Style::default().bg(BASE));
+    let kind = if d.entry.kind == "view" { "view (read-only here)" } else { "table" };
+    let text = if st.loading && st.loaded { "Reloading…".to_string() } else { format!("{} · {kind} · {} column{}", d.entry.label(), st.cols.len(), if st.cols.len() == 1 { "" } else { "s" }) };
+    put(f, g.footer.x + 1, g.footer.y, &text, g.footer.width.saturating_sub(1) as usize, dim());
+}
+
 fn draw_data(f: &mut Frame, content: Rect, d: &DataTab, focused: bool) {
     let g = data_geo(content);
     let (one, two) = data_buttons(&g, d.pending());
@@ -320,7 +367,9 @@ fn draw_data(f: &mut Frame, content: Rect, d: &DataTab, focused: bool) {
         put(f, fr.x, fr.y, "filter:", 7, Style::default().fg(YELLOW).bg(SURFACE0));
         render_ta(f, &e.ta, Rect::new(fr.x + 8, fr.y, fr.width.saturating_sub(8), 1));
     } else if !d.filter_text.is_empty() {
-        let room = fr.width.saturating_sub(1) as usize;
+        // The filter text yields to the buttons on its right.
+        let stop = one.iter().filter(|b| b.rect.x >= fr.x).map(|b| b.rect.x).min().unwrap_or(fr.x + fr.width);
+        let room = stop.saturating_sub(fr.x + 1) as usize;
         put(f, fr.x.saturating_sub(0), fr.y, &truncate(&format!("⏷ {}", d.filter_text), room), room, Style::default().fg(YELLOW).bg(BASE));
     }
     // grid
@@ -518,7 +567,12 @@ fn boxed(f: &mut Frame, r: Rect, title: &str, border: Color) {
 fn draw_review(f: &mut Frame, app: &App, d: &Dialog) {
     let Dialog::Review { conn, statements, yes, scroll, head, .. } = d else { return };
     let v = review_view(app.size, conn, statements, yes, *scroll, head.as_deref());
-    boxed(f, v.outer, "Safe Mode: confirm", YELLOW);
+    let title = match d {
+        Dialog::Review { then: Then::Ddl { .. } | Then::DdlAsk(_), .. } => "Change the structure",
+        Dialog::Review { then: Then::Sync(_), .. } => "Sync",
+        _ => "Safe Mode: confirm",
+    };
+    boxed(f, v.outer, title, YELLOW);
     let inner = v.outer.width.saturating_sub(4) as usize;
     let x = v.outer.x + 2;
     for (i, l) in v.head.iter().enumerate() {
@@ -543,6 +597,7 @@ fn draw_value(f: &mut Frame, app: &App, v: &ValueDlg) {
         match ask {
             ValueAsk::Discard => "Discard your changes to this value?".to_string(),
             ValueAsk::Quit(n) => format!("Quit and lose the changes to this value ({n} pending change(s) in all)?"),
+            ValueAsk::QuitJob(n) => format!("A job is still running; quitting may cut it off part-way ({n} pending change(s) are lost too). Quit anyway?"),
         }
     } else {
         let (chars, lines) = v.counts();
@@ -601,10 +656,15 @@ fn draw_file(f: &mut Frame, app: &App, d: &FileDlg) {
                 let st = Style::default().fg(TEXT).bg(if *cur { SURFACE1 } else { MANTLE });
                 put(f, r.x, r.y, &truncate(&format!("{}[{}] {text}", if *cur { "▸" } else { " " }, if *checked { "x" } else { " " }), room), room, st);
             }
+            Item::Row { text, cur } => {
+                let bg = if *cur { SURFACE1 } else { MANTLE };
+                fill(f, r, Style::default().bg(bg));
+                put(f, r.x, r.y, &truncate(&format!("{} {text}", if *cur { "▸" } else { " " }), room), room, Style::default().fg(TEXT).bg(bg));
+            }
             Item::Edit { label } => {
                 fill(f, r, Style::default().bg(bg));
                 put(f, r.x, r.y, label, v.label_w as usize, label_style);
-                if let Some(e) = d.editor() {
+                if let Some(e) = d.editor(row.field) {
                     let fr = Rect::new(r.x + v.label_w, r.y, r.width.saturating_sub(v.label_w), 1);
                     fill(f, fr, Style::default().bg(SURFACE1));
                     render_ta(f, &e.ta, fr);
@@ -710,7 +770,15 @@ pub const HELP: &[&str] = &[
     "  In the box: Ctrl+S apply (Ctrl+S again on the table commits)  Ctrl+N NULL  Esc cancel",
     "  +  add row    -  delete row    u  undo cell/row    o  sort by column",
     "  f  filter (column op value && …)    [ ]  page    r  reload",
-    "  Ctrl+S  commit    Ctrl+Z  discard (asks first)",
+    "  Ctrl+S  commit    Ctrl+Z  discard (asks first)    t  structure    m  table menu (rename, empty, drop)",
+    "Structure (t on a data tab; t again goes back)",
+    "  ↑ ↓ pick a column    a  add    r  rename    Enter or e  change type, NULL, default    -  drop (asks)    R  reload",
+    "  m  table menu: rename, empty (asks), drop (asks, closes the tab). Every change shows its SQL first;",
+    "  Safe Mode still applies (level 1 asks, level 2 refuses). SQLite cannot change a column in place.",
+    "  Tables pane: c or +  new table (a column list)",
+    "Sync",
+    "  Ctrl+Y or [Sync] (y on the connections screen)  copy tables to another saved connection:",
+    "  pick the target and tables, Enter previews the SQL, Ctrl+S syncs. Safe Mode applies to the target.",
     "Files",
     "  ^X export CSV/JSON    ^O import CSV (^I is Tab)    ^B backup .sql    ^L restore .sql    ~ and Tab work in paths",
     "  In the SQL editor ^X cuts a selection, else exports; ^B moves the cursor (use the Backup button)",

@@ -4,6 +4,7 @@
 //! touches the database, and writing or reading the file is left to the task the app starts.
 
 use super::app::{wrap, DlgBtn};
+use super::ddldlg::*;
 use super::files::*;
 use super::model::*;
 use super::widgets::*;
@@ -62,6 +63,12 @@ pub enum Out {
     Restore(Arc<String>),
     /// Read the columns of this table; the answer carries `seq`.
     Structure { entry: TableEntry, seq: u64 },
+    /// Read the SQL of a sync (`show`) or run it.
+    Sync { req: Arc<SyncReq>, show: bool },
+    /// Preview this structure change, then ask.
+    Ddl(Arc<DdlReq>),
+    /// A choice in the table menu.
+    Table(TableAct, TableEntry),
 }
 
 // ---------------------------------------------------------------- the path prompt
@@ -198,6 +205,8 @@ pub enum Item {
     /// A line of text the dialog edits; `which` says whose (the path, or the new table's name).
     Edit { label: &'static str },
     List { text: String, on: bool, cur: bool },
+    /// A line of a list to pick from, without a check box.
+    Row { text: String, cur: bool },
 }
 
 pub struct FRow {
@@ -216,11 +225,11 @@ pub struct FileView {
     pub label_w: u16,
 }
 
-type Items = Vec<(Item, Option<usize>)>;
+pub(super) type Items = Vec<(Item, Option<usize>)>;
 
 /// Place the items in a centered box with the buttons under them. `room` was what the builder
 /// was allowed, so the items fit; the box is only as tall as they are.
-fn layout(size: Rect, title: String, items: Items, buttons_spec: &[(&str, DlgBtn)]) -> FileView {
+pub(super) fn layout(size: Rect, title: String, items: Items, buttons_spec: &[(&str, DlgBtn)]) -> FileView {
     let w = size.width.saturating_sub(2).clamp(20, 76);
     let outer = centered(size, w, items.len() as u16 + 3);
     let x = outer.x + 2;
@@ -231,21 +240,21 @@ fn layout(size: Rect, title: String, items: Items, buttons_spec: &[(&str, DlgBtn
 }
 
 /// Most item rows a box can hold on a screen this tall.
-fn room(size: Rect) -> usize {
+pub(super) fn room(size: Rect) -> usize {
     size.height.saturating_sub(3) as usize
 }
 
-fn inner_w(size: Rect) -> usize {
+pub(super) fn inner_w(size: Rect) -> usize {
     size.width.saturating_sub(2).clamp(20, 76).saturating_sub(4) as usize
 }
 
-fn texts(lines: Vec<String>, tone: Tone, w: usize) -> Items {
+pub(super) fn texts(lines: Vec<String>, tone: Tone, w: usize) -> Items {
     wrap(&lines, w).into_iter().map(|l| (Item::Text(l, tone), None)).collect()
 }
 
 /// Groups of items in the order they are drawn, each with a priority; the lowest-priority groups
 /// are dropped until the rest fit in `room` rows.
-fn fit_groups(mut groups: Vec<(u8, Items)>, room: usize) -> Items {
+pub(super) fn fit_groups(mut groups: Vec<(u8, Items)>, room: usize) -> Items {
     while groups.iter().map(|g| g.1.len()).sum::<usize>() > room {
         match groups.iter().enumerate().filter(|(_, g)| g.0 < 255).min_by_key(|(_, g)| g.0).map(|(i, _)| i) {
             Some(i) => {
@@ -280,15 +289,15 @@ fn prompt_note(p: &PathPrompt, w: usize) -> (Item, Option<usize>) {
     (Item::Text(String::new(), Tone::Dim), None)
 }
 
-fn step(focus: usize, n: usize, d: isize) -> usize {
+pub(super) fn step(focus: usize, n: usize, d: isize) -> usize {
     (focus as isize + d).rem_euclid(n.max(1) as isize) as usize
 }
 
-fn toggled(k: &KeyEvent) -> bool {
+pub(super) fn toggled(k: &KeyEvent) -> bool {
     matches!(k.code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right)
 }
 
-fn plain(k: &KeyEvent) -> bool {
+pub(super) fn plain(k: &KeyEvent) -> bool {
     !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
@@ -959,7 +968,7 @@ impl RestoreDlg {
     fn view(&self, size: Rect) -> FileView {
         let w = inner_w(size);
         let note = if self.mysql {
-            "MySQL saves structure changes (CREATE, DROP) at once, so if this fails part-way, tables it created or dropped stay that way. Row changes are rolled back."
+            MYSQL_DDL_NOTE
         } else {
             "Every statement runs in one transaction: all or nothing."
         };
@@ -984,6 +993,10 @@ pub enum FileDlg {
     Open(Box<OpenDlg>),
     Import(Box<ImportDlg>),
     Restore(Box<RestoreDlg>),
+    Sync(Box<SyncDlg>),
+    Form(Box<FormDlg>),
+    NewTable(Box<NewTableDlg>),
+    Menu(Box<MenuDlg>),
 }
 
 impl PartialEq for FileDlg {
@@ -1007,6 +1020,10 @@ impl FileDlg {
             FileDlg::Open(d) => d.prompt.text(),
             FileDlg::Import(d) => d.name.text(),
             FileDlg::Restore(d) => d.file.clone(),
+            FileDlg::Sync(d) => format!("{}>{}", d.source_name, d.target().map(|t| t.conn.name.as_str()).unwrap_or("")),
+            FileDlg::Form(d) => d.editor(Some(0)).map(|e| e.text()).unwrap_or_default(),
+            FileDlg::NewTable(d) => d.editor(Some(0)).map(|e| e.text()).unwrap_or_default(),
+            FileDlg::Menu(d) => d.entry.label(),
         }
     }
 
@@ -1017,6 +1034,10 @@ impl FileDlg {
             FileDlg::Open(d) => d.view(size),
             FileDlg::Import(d) => d.view(size),
             FileDlg::Restore(d) => d.view(size),
+            FileDlg::Sync(d) => d.view(size),
+            FileDlg::Form(d) => d.view(size),
+            FileDlg::NewTable(d) => d.view(size),
+            FileDlg::Menu(d) => d.view(size),
         }
     }
 
@@ -1031,6 +1052,10 @@ impl FileDlg {
                 IField::Name => 1,
                 IField::Null => 2,
             },
+            FileDlg::Sync(d) => d.focus,
+            FileDlg::Form(d) => d.focus,
+            FileDlg::NewTable(d) => d.focus,
+            FileDlg::Menu(_) => 0,
         }
     }
 
@@ -1040,18 +1065,50 @@ impl FileDlg {
             FileDlg::Export(d) => Some(&d.prompt),
             FileDlg::Backup(d) => Some(&d.prompt),
             FileDlg::Open(d) => Some(&d.prompt),
-            FileDlg::Import(_) | FileDlg::Restore(_) => None,
+            FileDlg::Import(_) | FileDlg::Restore(_) | FileDlg::Sync(_) | FileDlg::Form(_) | FileDlg::NewTable(_) | FileDlg::Menu(_) => None,
         }
     }
 
-    /// The line the `Edit` row shows.
-    pub fn editor(&self) -> Option<&LineEdit> {
+    /// The line the `Edit` row of form field `field` shows.
+    pub fn editor(&self, field: Option<usize>) -> Option<&LineEdit> {
         match self {
             FileDlg::Export(d) => Some(&d.prompt.le),
             FileDlg::Backup(d) => Some(&d.prompt.le),
             FileDlg::Open(d) => Some(&d.prompt.le),
             FileDlg::Import(d) => Some(&d.name),
-            FileDlg::Restore(_) => None,
+            FileDlg::Restore(_) | FileDlg::Sync(_) | FileDlg::Menu(_) => None,
+            FileDlg::Form(d) => d.editor(field),
+            FileDlg::NewTable(d) => d.editor(field),
+        }
+    }
+
+    /// The id of the request this dialog waits for (a SQL preview), if it waits for one.
+    pub fn awaiting(&self) -> Option<u64> {
+        match self {
+            FileDlg::Sync(d) => d.awaiting,
+            FileDlg::Form(d) => d.awaiting,
+            FileDlg::NewTable(d) => d.awaiting,
+            _ => None,
+        }
+    }
+
+    /// Mark the dialog as waiting for request `id`, or as no longer waiting.
+    pub fn set_awaiting(&mut self, id: Option<u64>) {
+        match self {
+            FileDlg::Sync(d) => d.awaiting = id,
+            FileDlg::Form(d) => d.awaiting = id,
+            FileDlg::NewTable(d) => d.awaiting = id,
+            _ => {}
+        }
+    }
+
+    /// Show why the request failed, in the dialog that sent it.
+    pub fn set_error(&mut self, msg: String) {
+        match self {
+            FileDlg::Sync(d) => d.msg = Some(msg),
+            FileDlg::Form(d) => d.msg = Some(msg),
+            FileDlg::NewTable(d) => d.msg = Some(msg),
+            _ => {}
         }
     }
 
@@ -1062,6 +1119,10 @@ impl FileDlg {
             FileDlg::Open(d) => d.key(k),
             FileDlg::Import(d) => d.key(k),
             FileDlg::Restore(d) => d.key(k),
+            FileDlg::Sync(d) => d.key(k, size),
+            FileDlg::Form(d) => d.key(k),
+            FileDlg::NewTable(d) => d.key(k, size),
+            FileDlg::Menu(d) => d.key(k),
         }
     }
 
@@ -1071,6 +1132,8 @@ impl FileDlg {
             FileDlg::Backup(d) if d.focus == 4 => d.prompt.paste(text),
             FileDlg::Open(d) => d.prompt.paste(text),
             FileDlg::Import(d) if d.focus == IField::Name => d.name.paste(text),
+            FileDlg::Form(d) => d.paste(text),
+            FileDlg::NewTable(d) => d.paste(text),
             _ => {}
         }
     }
@@ -1085,6 +1148,10 @@ impl FileDlg {
                 FileDlg::Import(d) if b == DlgBtn::Yes => d.submit(),
                 FileDlg::Restore(d) if b == DlgBtn::Yes => Out::Restore(d.sql.clone()),
                 FileDlg::Import(_) | FileDlg::Restore(_) => Out::Close,
+                FileDlg::Sync(d) => d.click_button(b),
+                FileDlg::Form(d) => d.click_button(b),
+                FileDlg::NewTable(d) => d.click_button(b),
+                FileDlg::Menu(d) => d.click_button(b),
             };
         }
         if self.asking() {
@@ -1099,6 +1166,10 @@ impl FileDlg {
             FileDlg::Backup(d) => d.click_field(field, in_list, size),
             FileDlg::Open(_) | FileDlg::Restore(_) => Out::Stay,
             FileDlg::Import(d) => d.click_field(field),
+            FileDlg::Sync(d) => d.click_field(field, in_list, size),
+            FileDlg::Form(d) => d.click_field(field),
+            FileDlg::NewTable(d) => d.click_field(field, in_list, size),
+            FileDlg::Menu(d) => d.click_field(in_list),
         }
     }
 
