@@ -25,12 +25,14 @@ const driverShort = (d) => (DRIVERS.find((x) => x.id === d) || { short: '?' }).s
 
 const ICONS = {
   plug: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
+  power: '<path d="M12 3v8"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
   sync: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.7L20 8"/><path d="M20 3v5h-5"/>',
   table: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M3.5 14.5h17M10 9.5v10"/>',
   view: '<path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/>',
@@ -75,9 +77,10 @@ function showMenu(x, y, items) {
   const m = $('#menu');
   m.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : `<div data-i="${i}" class="${it.danger ? 'danger' : ''}">${h(it.label)}</div>`).join('');
   m.classList.remove('hidden');
+  m.style.left = '0px'; m.style.top = '0px';
   const r = m.getBoundingClientRect();
-  m.style.left = Math.min(x, innerWidth - r.width - 6) + 'px';
-  m.style.top = Math.min(y, innerHeight - r.height - 6) + 'px';
+  m.style.left = Math.max(6, Math.min(x, innerWidth - r.width - 6)) + 'px';
+  m.style.top = Math.max(6, Math.min(y, innerHeight - r.height - 6)) + 'px';
   m.onclick = (e) => {
     const i = e.target.dataset.i;
     if (i === undefined) return;
@@ -88,6 +91,25 @@ function showMenu(x, y, items) {
 function hideMenu() { $('#menu').classList.add('hidden'); }
 document.addEventListener('click', (e) => { if (!e.target.closest('#menu')) hideMenu(); });
 window.addEventListener('blur', hideMenu);
+
+// Long-press opens the same context menus on touch screens (iOS Safari never fires `contextmenu` for it).
+// `held` suppresses the click the lift would otherwise send, which would hide the menu or open the row underneath.
+let holdTimer = 0, holdFrom = null, held = false;
+const holdStop = () => { clearTimeout(holdTimer); holdFrom = null; };
+document.addEventListener('touchstart', (e) => {
+  holdStop(); held = false;
+  if (e.touches.length !== 1) return;
+  const { clientX, clientY } = e.touches[0], el = e.target;
+  holdFrom = { x: clientX, y: clientY };
+  holdTimer = setTimeout(() => { held = true; el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX, clientY })); }, 500);
+}, { passive: true });
+document.addEventListener('touchmove', (e) => {
+  const t = e.touches[0];
+  if (holdFrom && t && Math.hypot(t.clientX - holdFrom.x, t.clientY - holdFrom.y) > 10) holdStop();
+}, { passive: true });
+document.addEventListener('touchend', (e) => { holdStop(); if (held) { held = false; e.preventDefault(); } });
+document.addEventListener('touchcancel', holdStop, { passive: true });
+document.addEventListener('contextmenu', (e) => { if (e.isTrusted) held = true; holdStop(); }, { passive: true });
 
 function openModal(html, onReady) {
   const m = $('#modal');
@@ -245,6 +267,7 @@ function renderWelcome() {
     const row = e.target.closest('.conn');
     S.selected = row ? row.dataset.id : null;
     wl.querySelectorAll('.conn').forEach((r) => r.classList.toggle('sel', r.dataset.id === S.selected));
+    if (row && matchMedia('(pointer: coarse)').matches) location.hash = '#/ws/' + row.dataset.id;
   };
   wl.ondblclick = (e) => {
     const row = e.target.closest('.conn');
@@ -431,6 +454,8 @@ function renderWorkspace() {
   $('#root').innerHTML = `
   <div class="ws">
     <div class="ws-top">
+      <button class="icon-btn burger" id="w-burger" title="Tables" aria-label="Tables">${icon('menu')}</button>
+      <span class="tag ws-tag" style="background:${tagColor(c.tag)}">${h(c.tag)}</span>
       <button class="icon-btn" id="w-home" title="Back to connections">${icon('back')}</button>
       <button class="icon-btn" id="w-refresh" title="Reload tables">${icon('refresh')}</button>
       <button class="icon-btn" id="w-sql" title="New SQL query">${icon('sql')}</button>
@@ -442,7 +467,7 @@ function renderWorkspace() {
         <b>${h(c.name)}</b> <span style="color:var(--muted)">: ${h(driverName(c.driver))} : ${h(where)}</span></div></div>
       <button id="w-safe" class="safe on${+c.safe_mode || 0}" title="Safe Mode">${icon(+c.safe_mode ? 'lock' : 'unlock')} ${h(SAFE_SHORT[+c.safe_mode || 0])}</button>
       <button class="icon-btn" id="w-theme" title="Theme">${icon('palette')}</button>
-      <button id="w-close" title="Disconnect">Disconnect</button>
+      <button id="w-close" title="Disconnect" aria-label="Disconnect"><span class="ph-only">${icon('power')}</span><span class="lbl">Disconnect</span></button>
     </div>
     <div class="ws-body">
       <aside class="ws-side">
@@ -454,7 +479,11 @@ function renderWorkspace() {
         <div class="pane" id="pane"></div>
       </section>
     </div>
+    <div class="ws-back" id="ws-back"></div>
   </div>`;
+  const drawer = (open) => $('.ws').classList.toggle('ws-drawer-open', open);
+  $('#w-burger').onclick = () => drawer(!$('.ws').classList.contains('ws-drawer-open'));
+  $('#ws-back').onclick = () => drawer(false);
   $('#w-home').onclick = () => { location.hash = '#/'; };
   $('#w-refresh').onclick = refreshTables;
   $('#w-sql').onclick = () => newQueryTab();
@@ -551,6 +580,7 @@ function closeTab(i) {
 
 function openTable(t, mode = 'data') {
   const W = ws();
+  const wsEl = $('.ws'); if (wsEl) wsEl.classList.remove('ws-drawer-open');
   let i = W.tabs.findIndex((x) => x.type === 'table' && x.table === t.name && x.schema === t.schema);
   if (i < 0) {
     W.tabs.push({ type: 'table', table: t.name, schema: t.schema, kind: t.kind, mode, page: 0, sort: '', desc: false, filters: [], showFilter: false, data: null, structure: null, edits: {}, added: [], deleted: new Set(), sel: null });
@@ -565,6 +595,7 @@ function openTable(t, mode = 'data') {
 
 function newQueryTab(sql = '') {
   const W = ws();
+  const wsEl = $('.ws'); if (wsEl) wsEl.classList.remove('ws-drawer-open');
   queryCount += 1;
   W.tabs.push({ type: 'query', title: 'SQL Query ' + queryCount, sql, results: null, ractive: 0, error: null, ms: null, running: false });
   W.active = W.tabs.length - 1;
@@ -595,7 +626,7 @@ function hasPending() { return ws() && ws().tabs.some((t) => pendingCount(t)); }
 function renderPane() {
   const t = curTab();
   const pane = $('#pane');
-  if (!t) { pane.innerHTML = `<div class="welcome-pane">Open a table from the left, or start a ${icon('sql')} SQL query</div>`; return; }
+  if (!t) { pane.innerHTML = `<div class="welcome-pane">${matchMedia('(max-width: 720px)').matches ? `<span class="wp-text">Tap ${icon('menu')} to open a table, or start a ${icon('sql')} SQL query</span>` : `Open a table from the left, or start a ${icon('sql')} SQL query`}</div>`; return; }
   if (t.type === 'query') return renderQueryPane(t, pane);
   renderTablePane(t, pane);
 }
@@ -633,7 +664,7 @@ function renderTablePane(t, pane) {
       ${t.mode === 'data' ? '<button id="r-export">Export</button>' : ''}
       ${t.mode === 'structure' && t.kind !== 'view' ? '<button id="s-add">+ Column</button>' : ''}
       <span class="grow"></span>
-      ${n ? `<span class="pending">${n} change${n > 1 ? 's' : ''}</span><button id="c-preview">Preview SQL</button><button id="c-discard">Discard</button><button class="primary" id="c-commit">Commit</button>` : ''}
+      ${n ? `<span class="cgroup"><span class="pending">${n} change${n > 1 ? 's' : ''}</span><button id="c-preview">Preview SQL</button><button id="c-discard">Discard</button><button class="primary" id="c-commit">Commit</button></span>` : ''}
       ${t.mode === 'data' && d ? `<button id="p-prev" ${d.page === 0 ? 'disabled' : ''}>‹</button><span>${d.total ? `${from}–${to} of ${d.total}` : '0 rows'}</span><button id="p-next" ${d.page + 1 >= pages ? 'disabled' : ''}>›</button><span style="color:var(--faint)">${d.ms} ms</span>` : ''}
       <button id="r-reload" class="icon-btn" title="Reload">${icon('refresh')}</button>
     </div>`;
@@ -647,7 +678,10 @@ function renderTablePane(t, pane) {
   on('r-filter', () => { t.showFilter = !t.showFilter; if (t.showFilter && !t.filters.length) t.filters.push({ column: '', op: 'contains', value: '' }); renderPane(); });
   on('r-add', () => { t.added.push({}); renderPane(); renderTabs(); const gw = $('#gw'); gw.scrollTop = gw.scrollHeight; });
   on('r-del', () => deleteSelected(t));
-  on('c-discard', () => (t.mode === 'structure' ? (resetStruct(t), renderPane(), renderTabs()) : discard(t)));
+  on('c-discard', () => {
+    if (matchMedia('(max-width: 720px)').matches && !confirm('Discard all pending changes?')) return;
+    if (t.mode === 'structure') { resetStruct(t); renderPane(); renderTabs(); } else discard(t);
+  });
   on('s-add', () => { t.snew.push({ name: '', data_type: defaultType(), nullable: true, default: '' }); renderPane(); renderTabs(); });
   const ex = $('#r-export', pane);
   if (ex) ex.onclick = (e) => exportMenu(e, (fmt) => exportTable(t, fmt));
@@ -762,7 +796,9 @@ function wireGrid(t) {
     const finish = (save) => {
       if (done) return; done = true;
       if (save) setCell(t, tr, col, inp.value, cur);
+      const sl = gw.scrollLeft, st = gw.scrollTop;
       renderPane(); renderTabs();
+      const g2 = $('#gw'); if (g2) { g2.scrollLeft = sl; g2.scrollTop = st; }
     };
     inp.onkeydown = (ev) => {
       if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }

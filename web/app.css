@@ -54,7 +54,7 @@ svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-widt
 .welcome { display: flex; height: 100%; min-height: 420px; }
 .w-side { width: 250px; flex: none; background: var(--bg-side); display: flex; flex-direction: column;
   border-right: 1px solid var(--input); }
-.w-side-top { height: 54px; display: flex; align-items: center; padding: 0 12px 0 50px; }
+.w-side-top { height: 54px; display: flex; align-items: center; padding: 0 12px; }
 .seg { display: inline-flex; background: var(--ctl); border-radius: 18px; padding: 3px; gap: 2px; }
 .seg button { width: 32px; height: 28px; padding: 0; border-radius: 14px; background: transparent; color: var(--text2); }
 .seg button.on { background: var(--ctl-on); color: #fff; }
@@ -234,3 +234,87 @@ html, body { background: var(--main); }
 [data-theme="frappe"] .badge.sqlite { background: linear-gradient(135deg, #8caaee, #6c87c9); color: #232634; }
 [data-theme="frappe"] .badge.postgres { background: linear-gradient(135deg, #85c1dc, #5f9ab8); color: #232634; }
 [data-theme="frappe"] .badge.mysql { background: linear-gradient(135deg, #ef9f76, #d9825a); color: #232634; }
+
+/* ---------------------------------------------------------------- phone (<= 720px) */
+.burger, .ws-back, .ws-tag { display: none; }
+.cgroup { display: contents; }
+.ph-only { display: none; }
+@media (max-width: 720px) {
+  /* welcome: stacked, compact header row */
+  .welcome { flex-direction: column; min-height: 0; }
+  .w-side { width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 10px 10px;
+    border-right: 0; border-bottom: 1px solid var(--input); }
+  .w-side-top { order: 2; height: 40px; padding: 0; margin-left: auto; gap: 8px; }
+  .brand { display: contents; }
+  .brand img { order: 1; width: 40px; height: 33px; margin: 0; }
+  .brand h1 { order: 1; font-size: 22px; }
+  .brand .ver { order: 1; margin: 0; }
+  .brand .tagline { order: 3; flex-basis: 100%; }
+  .brand .actions { order: 4; margin: 0; }
+  .brand .actions button { min-height: 36px; }
+  .w-side-bottom { order: 5; flex: 1; padding: 0; min-width: 150px; }
+  .pill-btn { height: 40px; }
+  .w-main { flex: 1; min-height: 0; }
+  .w-top .search { min-width: 0; }
+  .w-top .search input { min-width: 0; width: 100%; }
+  .conn { min-height: 48px; }
+  .hist { min-height: 40px; }
+
+  /* workspace: scrollable toolbar, off-canvas tables drawer */
+  .ws-top { overflow-x: auto; scrollbar-width: none; }
+  .ws-top::-webkit-scrollbar { display: none; }
+  .ws-top > * { flex: none; }
+  .ws-top .status { order: 3; }
+  .status-pill { min-width: 0; white-space: nowrap; }
+  .ws-top #w-home, .ws-top #w-sql, .ws-top #w-safe, .ws-top #w-close { order: -1; }
+  .ws-top #w-close .ph-only { display: inline-flex; }
+  .ws-top #w-close .lbl { display: none; }
+  .welcome-pane .wp-text { display: block; max-width: 100%; padding: 0 24px; text-align: center; line-height: 1.7; }
+  .welcome-pane .wp-text svg { vertical-align: -3px; }
+  .burger { display: inline-flex; order: -2; }
+  .ws-top .icon-btn, .ws-top button { min-height: 40px; }
+  .ws-top .icon-btn { min-width: 40px; }
+  .ws-tag { display: inline-block; order: -2; }
+  .ws .ws-side { position: fixed; top: 46px; bottom: 0; left: 0; z-index: 30; width: min(80vw, 300px); background: var(--side);
+    box-shadow: 0 10px 30px rgba(0,0,0,.45); transform: translateX(-100%); visibility: hidden;
+    transition: transform .2s ease, visibility 0s linear .2s; }
+  .ws.ws-drawer-open .ws-side { transform: none; visibility: visible; transition: transform .2s ease; }
+  .ws.ws-drawer-open .ws-back { display: block; position: fixed; top: 46px; right: 0; bottom: 0; left: 0; z-index: 29;
+    background: rgba(0,0,0,.45); }
+  .ws-side .find input { min-width: 0; min-height: 36px; }
+  .titem { min-height: 40px; }
+  .ws-main { width: 100%; }
+  .bottombar { height: auto; min-height: 34px; flex-wrap: wrap; padding: 4px 8px; }
+
+  /* modals, menus, toast */
+  .modal { width: calc(100vw - 20px); max-width: none; padding: 14px; }
+  .form { grid-template-columns: minmax(0, 1fr); gap: 4px 0; }
+  .form label { text-align: left; margin-top: 6px; }
+  .form input, .form select, .form textarea { min-width: 0; max-width: 100%; }
+  .modal-foot { flex-wrap: wrap; }
+  .modal-foot .grow { flex-basis: 100%; }
+  .menu { max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); overflow: auto; }
+  .menu div { padding: 9px 10px; }
+  .toast { max-width: 90vw; }
+
+  /* touch: tap targets >= 40px, no iOS focus zoom */
+  .tabs { height: 40px; }
+  .tab { padding: 0 0 0 12px; }
+  .tab .x { display: inline-flex; align-items: center; justify-content: center; min-width: 40px; height: 40px; }
+  .ws-side .find .icon-btn { flex: none; width: 40px; height: 40px; }
+  .pill { height: 44px; }
+  .pill button { width: 40px; height: 40px; }
+  .search { height: 44px; }
+  .seg button { width: 40px; height: 40px; }
+  .w-side-top .icon-btn { width: 40px; height: 40px; }
+  .brand .actions button { min-height: 40px; }
+  .bottombar { gap: 8px; }
+  .bottombar button, .seg2 button { min-height: 40px; min-width: 40px; padding: 0 12px; }
+  .bottombar .icon-btn { width: 40px; padding: 0; }
+  .cgroup { display: flex; flex-basis: 100%; align-items: center; gap: 8px; }
+  .cgroup #c-commit { margin-left: auto; }
+  input, select, textarea, textarea.sql, .grid td input.cell, .grid td select.cell { font-size: 16px; }
+}
+@media (max-width: 720px) and (prefers-reduced-motion: reduce) {
+  .ws .ws-side, .ws.ws-drawer-open .ws-side { transition: none; }
+}
