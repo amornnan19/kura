@@ -52,3 +52,14 @@ cells are edited as text and long values are shown cut off.
 
 [PolyForm Noncommercial 1.0.0](LICENSE). Free for personal, research, educational and
 other noncommercial use. Commercial use is not permitted.
+
+## Development
+
+    make help        # every task
+    make dev         # start Postgres + MySQL in Docker, seed them, save both connections
+    make tui         # terminal UI on the dev data folder (.kura-dev)
+    make web         # web UI on http://127.0.0.1:4649 with the same data
+    make check       # clippy + tests
+    make db-down     # remove the test containers
+
+The test databases listen on 127.0.0.1 only (Postgres 15432, MySQL 13306, password `kura-dev`).
