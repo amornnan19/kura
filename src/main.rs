@@ -146,7 +146,7 @@ async fn info(State(s): State<Shared>) -> ApiResult {
 }
 
 async fn list_connections(State(s): State<Shared>) -> ApiResult {
-    let saved = s.store.load();
+    let saved = s.store.load()?;
     let open = s.sessions.read().await;
     let conns: Vec<Value> = saved
         .connections
@@ -219,30 +219,32 @@ fn clean(mut c: store::Connection) -> store::Connection {
 async fn create_connection(State(s): State<Shared>, Json(b): Json<ConnectionBody>) -> ApiResult {
     let mut c = clean(b.conn);
     c.id = uuid::Uuid::new_v4().to_string();
-    let mut saved = s.store.load();
-    if !c.group.is_empty() && !saved.groups.contains(&c.group) {
-        saved.groups.push(c.group.clone());
-    }
-    saved.connections.push(c.clone());
-    s.store.save(&saved)?;
+    s.store.update(|saved| {
+        if !c.group.is_empty() && !saved.groups.contains(&c.group) {
+            saved.groups.push(c.group.clone());
+        }
+        saved.connections.push(c.clone());
+        Ok(())
+    })?;
     Ok(Json(public_connection(&c)))
 }
 
 async fn update_connection(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<ConnectionBody>) -> ApiResult {
     let mut c = clean(b.conn);
     c.id = id.clone();
-    let mut saved = s.store.load();
-    let slot = saved
-        .connections
-        .iter_mut()
-        .find(|x| x.id == id)
-        .ok_or_else(|| err("The connection is missing"))?;
-    c.password = merge_password(slot, &c, b.clear_password);
-    *slot = c.clone();
-    if !c.group.is_empty() && !saved.groups.contains(&c.group) {
-        saved.groups.push(c.group.clone());
-    }
-    s.store.save(&saved)?;
+    s.store.update(|saved| {
+        let slot = saved
+            .connections
+            .iter_mut()
+            .find(|x| x.id == id)
+            .ok_or_else(|| anyhow::anyhow!("The connection is missing"))?;
+        c.password = merge_password(slot, &c, b.clear_password);
+        *slot = c.clone();
+        if !c.group.is_empty() && !saved.groups.contains(&c.group) {
+            saved.groups.push(c.group.clone());
+        }
+        Ok(())
+    })?;
     // Settings changed: the next open uses them.
     if let Some(p) = s.sessions.write().await.remove(&id) {
         close_pool(p).await;
@@ -252,9 +254,10 @@ async fn update_connection(State(s): State<Shared>, Path(id): Path<String>, Json
 }
 
 async fn delete_connection(State(s): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let mut saved = s.store.load();
-    saved.connections.retain(|c| c.id != id);
-    s.store.save(&saved)?;
+    s.store.update(|saved| {
+        saved.connections.retain(|c| c.id != id);
+        Ok(())
+    })?;
     if let Some(p) = s.sessions.write().await.remove(&id) {
         close_pool(p).await;
     }
@@ -272,34 +275,35 @@ struct GroupBody {
 }
 
 async fn group_action(State(s): State<Shared>, Json(b): Json<GroupBody>) -> ApiResult {
-    let mut saved = s.store.load();
     let name = b.name.trim().to_string();
     if name.is_empty() {
         return Err(err("Enter a group name"));
     }
-    if b.delete {
-        saved.groups.retain(|g| g != &name);
-        for c in saved.connections.iter_mut().filter(|c| c.group == name) {
-            c.group.clear();
+    let groups = s.store.update(|saved| {
+        if b.delete {
+            saved.groups.retain(|g| g != &name);
+            for c in saved.connections.iter_mut().filter(|c| c.group == name) {
+                c.group.clear();
+            }
+        } else if let Some(to) = b.rename_to.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            for g in saved.groups.iter_mut().filter(|g| **g == name) {
+                *g = to.clone();
+            }
+            for c in saved.connections.iter_mut().filter(|c| c.group == name) {
+                c.group = to.clone();
+            }
+        } else if !saved.groups.contains(&name) {
+            saved.groups.push(name);
         }
-    } else if let Some(to) = b.rename_to.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
-        for g in saved.groups.iter_mut().filter(|g| **g == name) {
-            *g = to.clone();
-        }
-        for c in saved.connections.iter_mut().filter(|c| c.group == name) {
-            c.group = to.clone();
-        }
-    } else if !saved.groups.contains(&name) {
-        saved.groups.push(name);
-    }
-    s.store.save(&saved)?;
-    Ok(Json(json!({ "groups": saved.groups })))
+        Ok(saved.groups.clone())
+    })?;
+    Ok(Json(json!({ "groups": groups })))
 }
 
 async fn test_connection(State(s): State<Shared>, Json(b): Json<ConnectionBody>) -> ApiResult {
     let mut c = b.conn;
     if c.password.is_empty() && !c.id.is_empty() {
-        if let Some(stored) = s.store.load().connections.into_iter().find(|x| x.id == c.id) {
+        if let Some(stored) = s.store.load()?.connections.into_iter().find(|x| x.id == c.id) {
             c.password = merge_password(&stored, &c, false);
         }
     }
@@ -330,7 +334,7 @@ async fn close_pool(p: db::Pool) {
 
 fn find_conn(s: &AppState, id: &str) -> Result<store::Connection, ApiError> {
     s.store
-        .load()
+        .load()?
         .connections
         .into_iter()
         .find(|c| c.id == id)
@@ -414,7 +418,9 @@ async fn table_export(State(s): State<Shared>, Path(id): Path<String>, Query(q):
     let filters: Vec<db::Filter> = if q.filters.is_empty() { vec![] } else { serde_json::from_str(&q.filters)? };
     let sort = if q.sort.is_empty() { None } else { Some((q.sort.as_str(), !q.desc)) };
     let r = db::table_export(&p, &q.schema, &q.table, sort, &filters).await?;
-    Ok(Json(serde_json::to_value(r)?))
+    let mut v = serde_json::to_value(r)?;
+    v["cap"] = json!(db::EXPORT_ROW_CAP);
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -646,11 +652,11 @@ struct SafeBody {
 }
 
 async fn set_safe_mode(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<SafeBody>) -> ApiResult {
-    let mut saved = s.store.load();
-    let c = saved.connections.iter_mut().find(|c| c.id == id).ok_or_else(|| err("The connection is missing"))?;
-    c.safe_mode = b.level.min(ops::SAFE_READ_ONLY);
-    let level = c.safe_mode;
-    s.store.save(&saved)?;
+    let level = s.store.update(|saved| {
+        let c = saved.connections.iter_mut().find(|c| c.id == id).ok_or_else(|| anyhow::anyhow!("The connection is missing"))?;
+        c.safe_mode = b.level.min(ops::SAFE_READ_ONLY);
+        Ok(c.safe_mode)
+    })?;
     close_ro(&s, &id).await;
     Ok(Json(json!({ "safe_mode": level })))
 }
@@ -671,13 +677,11 @@ async fn clear_history(State(s): State<Shared>) -> ApiResult {
 /// Create a small sample SQLite database and a saved connection to it.
 async fn seed_demo(st: &store::Store) -> anyhow::Result<String> {
     let path = st.dir().join("sample.sqlite");
-    let mut saved = st.load();
-    if let Some(c) = saved.connections.iter().find(|c| c.file == path.to_string_lossy()) {
+    if let Some(c) = st.load()?.connections.iter().find(|c| c.file == path.to_string_lossy()) {
         if path.exists() {
             return Ok(c.id.clone());
         }
     }
-    saved.connections.retain(|c| c.file != path.to_string_lossy());
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true))
         .await?;
@@ -694,15 +698,18 @@ async fn seed_demo(st: &store::Store) -> anyhow::Result<String> {
     .await?;
     pool.close().await;
     let id = uuid::Uuid::new_v4().to_string();
-    saved.connections.push(store::Connection {
-        id: id.clone(),
-        name: "Sample shop".into(),
-        driver: "sqlite".into(),
-        file: path.to_string_lossy().into_owned(),
-        tag: "local".into(),
-        ..Default::default()
-    });
-    st.save(&saved)?;
+    st.update(|saved| {
+        saved.connections.retain(|c| c.file != path.to_string_lossy());
+        saved.connections.push(store::Connection {
+            id: id.clone(),
+            name: "Sample shop".into(),
+            driver: "sqlite".into(),
+            file: path.to_string_lossy().into_owned(),
+            tag: "local".into(),
+            ..Default::default()
+        });
+        Ok(())
+    })?;
     Ok(id)
 }
 
@@ -724,6 +731,14 @@ struct Args {
 }
 
 fn parse_args() -> Args {
+    parse_args_from(std::env::args().skip(1)).unwrap_or_else(|msg| {
+        eprintln!("kura: {msg}");
+        std::process::exit(2);
+    })
+}
+
+/// Read the command line (without the program name); the `Err` text is what to tell the user.
+fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         port: None,
         data_dir: None,
@@ -733,11 +748,14 @@ fn parse_args() -> Args {
         shot_size: (760, 500),
         demo: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--port" => a.port = it.next().and_then(|v| v.parse().ok()),
-            "--data-dir" => a.data_dir = it.next().map(PathBuf::from),
+            "--port" => {
+                let port = it.next().and_then(|v| v.parse::<u16>().ok()).filter(|p| *p >= 1);
+                a.port = Some(port.ok_or("--port needs a number from 1 to 65535")?);
+            }
+            "--data-dir" => a.data_dir = Some(it.next().map(PathBuf::from).ok_or("--data-dir needs a folder")?),
             "--no-open" => a.open = false,
             "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
             "--shot-route" => a.shot_route = it.next().unwrap_or_default(),
@@ -758,7 +776,7 @@ fn parse_args() -> Args {
             other => eprintln!("kura: ignoring unknown option {other}"),
         }
     }
-    a
+    Ok(a)
 }
 
 #[tokio::main]
@@ -908,6 +926,22 @@ mod tests {
         let mut other_driver = mk("db.local", "app", "");
         other_driver.driver = "mysql".into();
         assert_eq!(merge_password(&stored, &other_driver, false), "");
+    }
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn port_and_data_dir_are_checked() {
+        assert_eq!(parse(&["--port", "5000"]).unwrap().port, Some(5000));
+        assert_eq!(parse(&["--port", "65535"]).unwrap().port, Some(65535));
+        assert_eq!(parse(&["--data-dir", "/x"]).unwrap().data_dir, Some(PathBuf::from("/x")));
+        assert!(parse(&[]).unwrap().port.is_none());
+        for bad in [&["--port", "abc"][..], &["--port", "0"], &["--port", "70000"], &["--port"]] {
+            assert_eq!(parse(bad).err().as_deref(), Some("--port needs a number from 1 to 65535"), "{bad:?}");
+        }
+        assert_eq!(parse(&["--data-dir"]).err().as_deref(), Some("--data-dir needs a folder"));
     }
 
     #[test]

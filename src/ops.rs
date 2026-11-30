@@ -523,7 +523,22 @@ fn simple_default(d: &str) -> bool {
 /// CREATE TABLE built from column facts (Postgres, and any cross-database copy).
 fn generic_create(from: Dialect, to: Dialect, name: &str, cols: &[ColumnInfo]) -> String {
     let mut parts = Vec::new();
-    for c in cols {
+    // MySQL allows AUTO_INCREMENT on one column, and only on the first column of a key: it is
+    // kept when the first primary-key column (the PK below is emitted in table order) is
+    // serial; any other serial column becomes a plain integer.
+    let auto_col = if to == Dialect::My {
+        cols.iter().position(|c| c.primary_key).filter(|&i| is_serial_default(&cols[i]))
+    } else {
+        None
+    };
+    for (i, c) in cols.iter().enumerate() {
+        if to == Dialect::My && auto_col != Some(i) && is_serial_default(c) {
+            let t = c.data_type.to_ascii_lowercase();
+            let ty = if t.contains("bigint") || t.contains("int8") || t == "bigserial" { "BIGINT" } else { "INT" };
+            let null = if c.nullable { "" } else { " NOT NULL" };
+            parts.push(format!("{} {ty}{null}", quote_ident(to, &c.name)));
+            continue;
+        }
         if let (Dialect::Pg, Dialect::Pg, Some(kind)) = (from, to, c.identity) {
             // Identity keeps its kind and gets no NOT NULL or DEFAULT of its own.
             let when = if kind == 'a' { "ALWAYS" } else { "BY DEFAULT" };
@@ -888,9 +903,33 @@ mod tests {
 
     #[test]
     fn identity_maps_to_auto_increment_elsewhere() {
-        let sql = generic_create(Dialect::Pg, Dialect::My, "t", &[identity_col('a')]);
+        let key = ColumnInfo { primary_key: true, ..identity_col('a') };
+        let sql = generic_create(Dialect::Pg, Dialect::My, "t", &[key]);
         assert!(sql.contains("AUTO_INCREMENT"), "{sql}");
         assert!(is_serial_default(&identity_col('d')));
+    }
+
+    #[test]
+    fn mysql_keeps_auto_increment_on_the_first_primary_key_only() {
+        let key = ColumnInfo { primary_key: true, ..pg_col("id", "integer", Some("nextval('t_id_seq'::regclass)"), false) };
+        let other = ColumnInfo { name: "n".into(), ..identity_col('d') };
+        let sql = generic_create(Dialect::Pg, Dialect::My, "t", &[key.clone(), other.clone()]);
+        assert_eq!(sql.matches("AUTO_INCREMENT").count(), 1, "{sql}");
+        assert!(sql.contains("`id` INT AUTO_INCREMENT"), "{sql}");
+        assert!(sql.contains("`n` BIGINT NOT NULL"), "{sql}");
+        let sql = generic_create(Dialect::Pg, Dialect::My, "t", &[other]);
+        assert!(!sql.contains("AUTO_INCREMENT"), "{sql}");
+        assert!(sql.contains("`n` BIGINT NOT NULL"), "{sql}");
+        let second = ColumnInfo { name: "id2".into(), ..key };
+        let sql = generic_create(Dialect::Pg, Dialect::My, "t", &[ColumnInfo { name: "id1".into(), ..second.clone() }, second.clone()]);
+        assert_eq!(sql.matches("AUTO_INCREMENT").count(), 1, "{sql}");
+        // A serial column that is not the first column of a composite PK cannot keep it
+        // (MySQL error 1075): PRIMARY KEY (order_id, n) with n serial.
+        let order_id = ColumnInfo { primary_key: true, ..pg_col("order_id", "integer", None, false) };
+        let n = ColumnInfo { name: "n".into(), ..second };
+        let sql = generic_create(Dialect::Pg, Dialect::My, "lines", &[order_id, n]);
+        assert!(!sql.contains("AUTO_INCREMENT"), "{sql}");
+        assert!(sql.contains("`n` INT NOT NULL"), "{sql}");
     }
 
     #[test]

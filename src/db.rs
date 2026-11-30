@@ -21,6 +21,8 @@ pub const MYSQL_DEFAULT_PORT: u16 = 3306;
 pub const PAGE_SIZE: u64 = 300;
 /// Most rows kept from one statement in the SQL editor.
 pub const QUERY_ROW_CAP: usize = 10_000;
+/// Most rows one table export returns.
+pub const EXPORT_ROW_CAP: usize = 1_000_000;
 /// Seconds to wait when connecting.
 pub const CONNECT_TIMEOUT_SECS: u64 = 10;
 
@@ -642,10 +644,11 @@ pub async fn table_page(
         Some((c, asc)) if !c.is_empty() => format!(" ORDER BY {} {}", quote_ident(d, c), if asc { "ASC" } else { "DESC" }),
         _ => String::new(),
     };
-    let sql = format!(
-        "SELECT * FROM {from}{wher}{order} LIMIT {PAGE_SIZE} OFFSET {}",
-        page * PAGE_SIZE
-    );
+    let offset = page
+        .checked_mul(PAGE_SIZE)
+        .filter(|o| *o <= i64::MAX as u64)
+        .ok_or_else(|| anyhow::anyhow!("That page is out of range"))?;
+    let sql = format!("SELECT * FROM {from}{wher}{order} LIMIT {PAGE_SIZE} OFFSET {offset}");
     let rows = query_rows(pool, &sql).await?;
     let count = query_rows(pool, &format!("SELECT COUNT(*) FROM {from}{wher}")).await?;
     let total = count
@@ -761,7 +764,7 @@ pub fn elapsed_ms(start: Instant) -> u64 {
 }
 
 
-/// Every row matching the filters and sort (up to QUERY_ROW_CAP), for export.
+/// Every row matching the filters and sort (up to EXPORT_ROW_CAP), for export.
 pub async fn table_export(
     pool: &Pool,
     schema: &str,
@@ -775,7 +778,8 @@ pub async fn table_export(
         _ => String::new(),
     };
     let sql = format!("SELECT * FROM {}{}{order}", table_ref(d, schema, table), filter_sql(d, filters));
-    let mut r = query_rows(pool, &sql).await?;
+    let all = run_sql_cap(pool, &sql, EXPORT_ROW_CAP).await?;
+    let mut r = all.into_iter().find(|r| !r.columns.is_empty()).unwrap_or_default();
     if r.columns.is_empty() {
         r.columns = table_columns(pool, schema, table).await?.into_iter().map(|c| c.name).collect();
     }
@@ -801,6 +805,19 @@ mod tests {
         let p = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
         sqlx::raw_sql("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);").execute(&p).await.unwrap();
         Pool::Sqlite(p)
+    }
+
+    #[tokio::test]
+    async fn table_page_rejects_an_overflowing_page() {
+        let (dir, c) = temp_db();
+        let p = seed(&c).await;
+        for page in [u64::MAX, u64::MAX / PAGE_SIZE + 1, i64::MAX as u64 / PAGE_SIZE + 1] {
+            let e = table_page(&p, "", "t", page, None, &[]).await.err().expect("page should be rejected");
+            assert!(e.to_string().contains("out of range"), "{page}: {e}");
+        }
+        let ok = table_page(&p, "", "t", 0, None, &[]).await.unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

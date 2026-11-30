@@ -822,9 +822,12 @@ async function commitTab(t, preview = false) {
 }
 
 // ---------------------------------------------------------------- export
+const MYSQL_DDL_NOTE = 'MySQL saves structure changes (CREATE, DROP) at once, so if this fails part-way, tables it created or dropped stay that way. Row changes are rolled back.';
 function csvCell(v) {
   if (v === null || v === undefined) return '';
-  const s = String(v);
+  let s = String(v);
+  // A cell a spreadsheet would run as a formula gets a leading quote; plain numbers stay numbers.
+  if (/^[=+\-@\t\r]/.test(s) && !/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(s)) s = "'" + s;
   return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 function download(name, text, type) {
@@ -834,7 +837,7 @@ function download(name, text, type) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
-function exportRows(name, columns, rows, fmt, truncated) {
+function exportRows(name, columns, rows, fmt, truncated, cap) {
   if (fmt === 'json') {
     const objs = rows.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i]])));
     download(name + '.json', JSON.stringify(objs, null, 2), 'application/json');
@@ -842,7 +845,7 @@ function exportRows(name, columns, rows, fmt, truncated) {
     const lines = [columns.map(csvCell).join(',')].concat(rows.map((r) => r.map(csvCell).join(',')));
     download(name + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv');
   }
-  toast(`Exported ${rows.length} row${rows.length === 1 ? '' : 's'}${truncated ? ' (first 10,000)' : ''}`);
+  toast(`Exported ${rows.length} row${rows.length === 1 ? '' : 's'}${truncated ? ` (first ${(cap || 10000).toLocaleString()})` : ''}`);
 }
 function exportMenu(e, run) {
   const r = e.target.getBoundingClientRect();
@@ -856,7 +859,7 @@ async function exportTable(t, fmt) {
   const qs = new URLSearchParams({ table: t.table, schema: t.schema || '', sort: t.sort, desc: t.desc, filters: JSON.stringify(t.filters.filter((f) => f.column)) });
   try {
     const r = await api('GET', `/sessions/${encodeURIComponent(ws().id)}/export?${qs}`);
-    exportRows(t.table, r.columns, r.rows, fmt, r.truncated);
+    exportRows(t.table, r.columns, r.rows, fmt, r.truncated, r.cap);
   } catch (err) { toast(err.message, true); }
 }
 
@@ -1218,7 +1221,7 @@ function importCsvDialog(tableName) {
         <label style="color:var(--text);margin-left:12px"><input type="checkbox" id="ic-null" checked> Empty cells as NULL</label></div>
       <div class="full" id="ic-preview"></div>
     </div>
-    <div class="modal-foot"><span class="grow" id="ic-msg">Columns are matched by name; rows go in as one transaction.</span><button id="ic-cancel">Cancel</button><button class="primary" id="ic-go">Import</button></div>`, (m) => {
+    <div class="modal-foot"><span class="grow" id="ic-msg">${W.conn.driver === 'mysql' ? MYSQL_DDL_NOTE : 'Columns are matched by name; rows go in as one transaction.'}</span><button id="ic-cancel">Cancel</button><button class="primary" id="ic-go">Import</button></div>`, (m) => {
     const sync = () => { const isNew = !$('#ic-table', m).value; $('#ic-new', m).disabled = !isNew; };
     sync();
     $('#ic-table', m).onchange = sync;
@@ -1279,7 +1282,7 @@ function restoreDialog() {
   const W = ws();
   openModal(`<h2>Restore from SQL file</h2>
     <div class="form"><label>File</label><input type="file" id="rs-file" accept=".sql,.txt"><label>Into</label><div>${h(W.conn.name)}</div></div>
-    <div class="modal-foot"><span class="grow" id="rs-msg">Every statement runs in one transaction: all or nothing.</span><button id="rs-cancel">Cancel</button><button class="primary" id="rs-go">Restore</button></div>`, (m) => {
+    <div class="modal-foot"><span class="grow" id="rs-msg">${W.conn.driver === 'mysql' ? MYSQL_DDL_NOTE : 'Every statement runs in one transaction: all or nothing.'}</span><button id="rs-cancel">Cancel</button><button class="primary" id="rs-go">Restore</button></div>`, (m) => {
     $('#rs-cancel', m).onclick = closeModal;
     $('#rs-go', m).onclick = async () => {
       const f = $('#rs-file', m).files[0];
@@ -1339,6 +1342,11 @@ function backupDialog(chosen) {
   });
 }
 
+function syncNote(targetId) {
+  const t = S.conns.find((c) => c.id === targetId);
+  return t && t.driver === 'mysql' ? MYSQL_DDL_NOTE : 'Copies the chosen tables into the target in one transaction.';
+}
+
 async function syncDialog(sourceId) {
   if (!S.conns.length) await loadConnections().catch(() => {});
   if (S.conns.length < 2) { toast('Sync needs two connections: add another one first.', true); return; }
@@ -1355,7 +1363,7 @@ async function syncDialog(sourceId) {
         <label style="color:var(--text)"><input type="checkbox" id="sy-data" checked> Data</label>
         <label style="color:var(--text)"><input type="checkbox" id="sy-drop" checked> Replace tables that exist</label></div>
     </div>
-    <div class="modal-foot"><span class="grow" id="sy-msg">Copies the chosen tables into the target in one transaction.</span><button id="sy-cancel">Cancel</button><button id="sy-preview">Preview SQL</button><button class="primary" id="sy-go">Sync</button></div>`, (m) => {
+    <div class="modal-foot"><span class="grow" id="sy-msg">${syncNote(dst)}</span><button id="sy-cancel">Cancel</button><button id="sy-preview">Preview SQL</button><button class="primary" id="sy-go">Sync</button></div>`, (m) => {
     let picked = () => [];
     const loadTables = async () => {
       const box = $('#sy-tables', m);
@@ -1370,6 +1378,7 @@ async function syncDialog(sourceId) {
     $('#sy-src', m).onchange = loadTables;
     $('#sy-cancel', m).onclick = closeModal;
     const msg = (t, err) => { const el = $('#sy-msg', m); el.textContent = t; el.className = 'grow ' + (err ? 'msg-err' : ''); };
+    $('#sy-dst', m).onchange = () => msg(syncNote($('#sy-dst', m).value));
     const body = (preview, confirmed) => ({ source: $('#sy-src', m).value, target: $('#sy-dst', m).value, tables: picked(), structure: $('#sy-struct', m).checked, data: $('#sy-data', m).checked, drop: $('#sy-drop', m).checked, preview, confirmed });
     $('#sy-preview', m).onclick = async () => {
       try { const r = await api('POST', '/sync', body(true, false)); msg(''); $('#sy-msg', m).innerHTML = `<div class="preview-sql">${h(r.sql.slice(0, 60).join(';\n') + ';' + (r.sql.length > 60 ? `\n… ${r.sql.length - 60} more` : ''))}</div>`; } catch (e) { msg(e.message, true); }

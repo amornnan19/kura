@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many history entries are kept (oldest dropped first).
@@ -60,6 +61,8 @@ pub struct Saved {
 
 pub struct Store {
     dir: PathBuf,
+    /// Held for each load, change, save of a JSON file so overlapping requests cannot lose updates.
+    lock: Mutex<()>,
 }
 
 pub fn now_ms() -> u64 {
@@ -112,10 +115,14 @@ fn restrict(path: &std::path::Path, mode: u32) {
     let _ = (path, mode);
 }
 
+fn unreadable(e: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("Kura could not read connections.json ({e}). The file was left untouched; fix it, or restore the previous version from connections.json.bak, then restart.")
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> anyhow::Result<Self> {
         create_private_dir(&dir)?;
-        let store = Self { dir };
+        let store = Self { dir, lock: Mutex::new(()) };
         for name in ["connections.json", "history.json"] {
             restrict(&store.path(name), 0o600);
         }
@@ -130,10 +137,14 @@ impl Store {
         self.dir.join(name)
     }
 
-    fn write_json<T: Serialize>(&self, name: &str, value: &T) -> anyhow::Result<()> {
+    /// The lock guards plain data on disk, so a panic elsewhere must not wedge it.
+    fn guard(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_bytes(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         let tmp = self.path(&format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(value)?;
-        let written = write_private(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, self.path(name)));
+        let written = write_private(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, self.path(name)));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -141,25 +152,55 @@ impl Store {
         Ok(())
     }
 
-    pub fn load(&self) -> Saved {
-        std::fs::read(self.path("connections.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn write_json<T: Serialize>(&self, name: &str, value: &T) -> anyhow::Result<()> {
+        self.write_bytes(name, &serde_json::to_vec_pretty(value)?)
     }
 
-    pub fn save(&self, saved: &Saved) -> anyhow::Result<()> {
+    /// Saved connections. A missing file is empty; an unreadable one is an error and is never overwritten.
+    pub fn load(&self) -> anyhow::Result<Saved> {
+        let bytes = match std::fs::read(self.path("connections.json")) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Saved::default()),
+            Err(e) => return Err(unreadable(&e)),
+        };
+        serde_json::from_slice(&bytes).map_err(|e| unreadable(&e))
+    }
+
+    /// Load, change and save `connections.json` as one step; the change must not `.await`.
+    pub fn update<F, T>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Saved) -> anyhow::Result<T>,
+    {
+        let _guard = self.guard();
+        let mut saved = self.load()?;
+        let out = f(&mut saved)?;
+        self.save(&saved)?;
+        Ok(out)
+    }
+
+    /// Write `connections.json`, first keeping the previous file as `connections.json.bak`.
+    fn save(&self, saved: &Saved) -> anyhow::Result<()> {
+        if let Ok(old) = std::fs::read(self.path("connections.json")) {
+            self.write_bytes("connections.json.bak", &old)?;
+        }
         self.write_json("connections.json", saved)
     }
 
+    /// Query history. A file that does not parse is moved aside and history starts over.
     pub fn history(&self) -> Vec<HistoryEntry> {
-        std::fs::read(self.path("history.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Ok(bytes) = std::fs::read(self.path("history.json")) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            let aside = format!("history.json.corrupt-{}", now_ms());
+            let _ = std::fs::rename(self.path("history.json"), self.path(&aside));
+            eprintln!("kura: history.json could not be read ({e}); moved it to {aside} and started a new history");
+            Vec::new()
+        })
     }
 
     pub fn push_history(&self, entry: HistoryEntry) -> anyhow::Result<()> {
+        let _guard = self.guard();
         let mut all = self.history();
         all.push(entry);
         if all.len() > HISTORY_LIMIT {
@@ -170,6 +211,7 @@ impl Store {
     }
 
     pub fn clear_history(&self) -> anyhow::Result<()> {
+        let _guard = self.guard();
         self.write_json("history.json", &Vec::<HistoryEntry>::new())
     }
 }
@@ -194,7 +236,7 @@ mod tests {
         let dir = temp_dir("new");
         let store = Store::new(dir.clone()).unwrap();
         let saved = Saved { connections: vec![Connection { id: "a".into(), driver: "sqlite".into(), password: "pw".into(), ..Default::default() }], groups: vec![] };
-        store.save(&saved).unwrap();
+        store.update(|s| { *s = saved.clone(); Ok(()) }).unwrap();
         store.push_history(HistoryEntry::default()).unwrap();
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&dir.join("connections.json")), 0o600);
@@ -228,6 +270,84 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "mine").unwrap();
         Store::new(dir.clone()).unwrap();
         assert_eq!(mode(&dir), 0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_connections_file_is_never_overwritten() {
+        let dir = temp_dir("corrupt");
+        let store = Store::new(dir.clone()).unwrap();
+        let file = dir.join("connections.json");
+        std::fs::write(&file, b"{ not json").unwrap();
+        let err = store.load().unwrap_err().to_string();
+        assert!(err.contains("could not read connections.json") && err.contains("left untouched"), "{err}");
+        assert!(store.update(|s| { s.groups.push("g".into()); Ok(()) }).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{ not json");
+        assert!(!dir.join("connections.json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_connections_file_is_empty() {
+        let dir = temp_dir("missing");
+        let store = Store::new(dir.clone()).unwrap();
+        assert!(store.load().unwrap().connections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_keeps_a_private_backup_of_the_previous_file() {
+        let dir = temp_dir("bak");
+        let store = Store::new(dir.clone()).unwrap();
+        store.update(|s| { s.groups.push("one".into()); Ok(()) }).unwrap();
+        let before = std::fs::read(dir.join("connections.json")).unwrap();
+        store.update(|s| { s.groups.push("two".into()); Ok(()) }).unwrap();
+        let bak = dir.join("connections.json.bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), before);
+        assert_eq!(mode(&bak), 0o600);
+        assert_eq!(store.load().unwrap().groups, vec!["one", "two"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_updates_do_not_lose_each_other() {
+        let dir = temp_dir("race");
+        let store = std::sync::Arc::new(Store::new(dir.clone()).unwrap());
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .update(|s| {
+                            s.connections.push(Connection { id: i.to_string(), driver: "sqlite".into(), ..Default::default() });
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.load().unwrap().connections.len(), 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_history_is_moved_aside_and_restarted() {
+        let dir = temp_dir("hist");
+        let store = Store::new(dir.clone()).unwrap();
+        std::fs::write(dir.join("history.json"), b"garbage").unwrap();
+        assert!(store.history().is_empty());
+        let aside: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("history.json.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read(dir.join(&aside[0])).unwrap(), b"garbage");
+        store.push_history(HistoryEntry { sql: "select 1".into(), ..Default::default() }).unwrap();
+        assert_eq!(store.history().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
