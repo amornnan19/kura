@@ -624,6 +624,19 @@ pub struct ColumnInfo {
     /// Postgres identity column: `'a'` = ALWAYS, `'d'` = BY DEFAULT.
     #[serde(skip)]
     pub identity: Option<char>,
+    /// MySQL `EXTRA` (`auto_increment`, `on update CURRENT_TIMESTAMP`, `DEFAULT_GENERATED`, …); empty elsewhere.
+    #[serde(default)]
+    pub extra: String,
+}
+
+/// A MySQL column's default as SQL. `information_schema` gives a literal default without its
+/// quotes and an expression default (`DEFAULT_GENERATED` in `extra`) as the bare expression.
+pub fn mysql_default(default: Option<String>, extra: &str) -> Option<String> {
+    let d = default?;
+    if extra.to_ascii_uppercase().contains("DEFAULT_GENERATED") || d.trim().parse::<f64>().is_ok() {
+        return Some(d);
+    }
+    Some(quote_literal(Dialect::My, &d))
 }
 
 pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Result<Vec<ColumnInfo>> {
@@ -647,6 +660,7 @@ pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Re
                     default: row.get(4).cloned().flatten(),
                     primary_key: row.get(5).cloned().flatten().map(|p| p != "0").unwrap_or(false),
                     identity: None,
+                    extra: String::new(),
                 })
                 .collect())
         }
@@ -678,26 +692,31 @@ pub async fn table_columns(pool: &Pool, schema: &str, table: &str) -> anyhow::Re
                     default: row.get(3).cloned().flatten(),
                     primary_key: truthy(&row.get(4).cloned().flatten()),
                     identity: row.get(5).cloned().flatten().and_then(|v| v.chars().next()).filter(|c| matches!(c, 'a' | 'd')),
+                    extra: String::new(),
                 })
                 .collect())
         }
         Dialect::My => {
             let schema_expr = if schema.is_empty() { "DATABASE()".to_string() } else { quote_literal(d, schema) };
             let sql = format!(
-                "SELECT column_name, column_type, is_nullable, column_default, column_key \
+                "SELECT column_name, column_type, is_nullable, column_default, column_key, extra \
                  FROM information_schema.columns WHERE table_schema = {schema_expr} AND table_name = {} ORDER BY ordinal_position",
                 quote_literal(d, table)
             );
             let r = query_rows(pool, &sql).await?;
             Ok(r.rows
                 .into_iter()
-                .map(|row| ColumnInfo {
-                    name: row.first().cloned().flatten().unwrap_or_default(),
-                    data_type: row.get(1).cloned().flatten().unwrap_or_default(),
-                    nullable: truthy(&row.get(2).cloned().flatten()),
-                    default: row.get(3).cloned().flatten(),
-                    primary_key: truthy(&row.get(4).cloned().flatten()),
-                    identity: None,
+                .map(|row| {
+                    let extra = row.get(5).cloned().flatten().unwrap_or_default();
+                    ColumnInfo {
+                        name: row.first().cloned().flatten().unwrap_or_default(),
+                        data_type: row.get(1).cloned().flatten().unwrap_or_default(),
+                        nullable: truthy(&row.get(2).cloned().flatten()),
+                        default: mysql_default(row.get(3).cloned().flatten(), &extra),
+                        primary_key: truthy(&row.get(4).cloned().flatten()),
+                        identity: None,
+                        extra,
+                    }
                 })
                 .collect())
         }
@@ -933,6 +952,21 @@ mod tests {
     use super::*;
     use crate::ops;
     use serde_json::json;
+
+    #[test]
+    fn a_mysql_default_comes_back_as_sql() {
+        // a literal default arrives without quotes: it is quoted again (with the quote doubled)
+        assert_eq!(mysql_default(Some("abc".into()), ""), Some("'abc'".into()));
+        assert_eq!(mysql_default(Some("it's".into()), ""), Some("'it''s'".into()));
+        assert_eq!(mysql_default(Some("a\\b".into()), ""), Some("'a\\\\b'".into()));
+        // numbers stay numbers; an expression default stays the expression
+        assert_eq!(mysql_default(Some("3".into()), ""), Some("3".into()));
+        assert_eq!(mysql_default(Some("-1.5".into()), ""), Some("-1.5".into()));
+        assert_eq!(mysql_default(Some("CURRENT_TIMESTAMP".into()), "DEFAULT_GENERATED on update CURRENT_TIMESTAMP"), Some("CURRENT_TIMESTAMP".into()));
+        assert_eq!(mysql_default(Some("abc".into()), "DEFAULT_GENERATED"), Some("abc".into()));
+        // no default stays none
+        assert_eq!(mysql_default(None, "auto_increment"), None);
+    }
 
     fn temp_db() -> (std::path::PathBuf, Connection) {
         let dir = std::env::temp_dir().join(format!("kura-test-{}", uuid::Uuid::new_v4()));

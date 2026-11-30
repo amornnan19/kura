@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     fn pg_col(name: &str, ty: &str, default: Option<&str>, nullable: bool) -> ColumnInfo {
-        ColumnInfo { name: name.into(), data_type: ty.into(), nullable, default: default.map(String::from), primary_key: false, identity: None }
+        ColumnInfo { name: name.into(), data_type: ty.into(), nullable, default: default.map(String::from), primary_key: false, identity: None, extra: String::new() }
     }
 
     #[test]
@@ -1254,6 +1254,13 @@ mod tests {
             assert!(!sql.contains("NOT NULL"), "{sql}");
             assert!(!sql.contains("DEFAULT"), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_quoted_mysql_default_survives_a_dump_to_mysql_and_to_postgres() {
+        let c = ColumnInfo { default: Some("'abc'".into()), ..pg_col("s", "varchar(20)", None, true) };
+        assert!(generic_create(Dialect::My, Dialect::My, "t", std::slice::from_ref(&c)).contains("`s` varchar(20) DEFAULT 'abc'"));
+        assert!(generic_create(Dialect::My, Dialect::Pg, "t", &[c]).contains("DEFAULT 'abc'"));
     }
 
     fn identity_col(kind: char) -> ColumnInfo {
