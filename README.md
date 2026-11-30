@@ -15,6 +15,39 @@ table data with filters, sorting, inline edits and commit; structure editing; SQ
 CSV/JSON export; CSV import; .sql backup and restore; sync between connections;
 query history; Catppuccin Frappé and Classic Dark themes; open workspaces in new windows.
 
+## Terminal UI
+
+    cargo run -- tui                       # same saved connections as the web UI
+    cargo run -- tui --data-dir ./data     # another data folder
+    cargo run -- tui --demo                # also adds the sample SQLite database
+
+`kura tui` opens a keyboard and mouse driven interface in the terminal. It does not start
+the web server and works on the same saved connections, Safe Mode levels and history as the
+web UI; the same rules apply (Safe Mode, read-only connections, primary-key checks on commit).
+A web server and a terminal UI can run on one data folder at the same time.
+
+Keys (press `?` for the list in the app):
+
+- Connections: `Up`/`Down` move, `Enter` connect, `/` search, `n` new, `e` edit, `d` delete, `q` quit.
+- Workspace: `Tab` moves between the tables pane and the tab, `F7`/`F8` switch tabs, `x` closes a
+  tab, `n` opens a SQL tab, `s` (or `F4`) sets Safe Mode, `d` (or `F3`) disconnects.
+- Data tab: arrows move, `Enter` edits a cell, `+` adds a row, `-` deletes one, `u` undoes,
+  `o` sorts by the column, `f` filters (`column op value`, joined with `&&`), `[` `]` change page,
+  `Ctrl+S` commits, `Ctrl+Z` discards. Safe Mode "ask" shows the SQL first; "read only" refuses.
+- SQL tab: `F5` (or `Ctrl+R`) runs the statement at the cursor (or the selection), `F6` (or `Ctrl+G`) runs everything. Mac function keys are often media keys, so `Ctrl+T` (Safe Mode), `Ctrl+W` (close tab) and `Ctrl+PgUp`/`Ctrl+PgDn` (tabs) do the same as `F4`, `x`, `F7`/`F8`. While a text field (the SQL editor, a cell, the filter line) has the focus, `Ctrl+A/E/W/K/U` edit the text and `?` is a character (use `F1` for help); closing a SQL tab that has text asks first.
+- Safe Mode "ask" lists the statements first; `y` or clicking Run runs them (Enter does not), `Esc` cancels, arrows and the wheel scroll the list.
+- `Ctrl+C` quits from anywhere (it asks first when edits are pending); the terminal is restored on exit, on errors, on panics and on SIGTERM/SIGHUP. Pasting text (bracketed paste) goes into the focused field only.
+
+Mouse: click to select or open, double-click a cell to edit it, click a column header to
+sort, click the buttons (`Commit`, `Run`, `Disconnect`, the Safe Mode label), scroll with the
+wheel and drag the divider between the panes. To select text with the mouse, hold `Shift`
+(`Option` in some macOS terminals) while you drag, because the app owns the mouse. Terminals
+without mouse support still work with the keyboard alone.
+
+v1 limits: no structure editing, import/export, backup/restore or sync (use the web UI); one
+colour theme; paging, sorting and filtering ask you to commit or discard pending edits first;
+cells are edited as text and long values are shown cut off.
+
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE). Free for personal, research, educational and

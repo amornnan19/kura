@@ -1,0 +1,643 @@
+//! Drawing. Reads `App` and paints it; all positions come from the geometry functions the
+//! input handlers use too, so what is drawn is what a click hits.
+
+use super::app::*;
+use super::widgets::*;
+use super::workspace::*;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::Clear;
+use ratatui::Frame;
+
+// Catppuccin Frappé, the palette of the web UI.
+const BASE: Color = Color::Rgb(0x30, 0x34, 0x46);
+const MANTLE: Color = Color::Rgb(0x29, 0x2c, 0x3c);
+const TEXT: Color = Color::Rgb(0xc6, 0xd0, 0xf5);
+const SUBTEXT: Color = Color::Rgb(0xa5, 0xad, 0xce);
+const OVERLAY: Color = Color::Rgb(0x73, 0x79, 0x94);
+const SURFACE0: Color = Color::Rgb(0x41, 0x45, 0x59);
+const SURFACE1: Color = Color::Rgb(0x51, 0x57, 0x6d);
+const BLUE: Color = Color::Rgb(0x8c, 0xaa, 0xee);
+const GREEN: Color = Color::Rgb(0xa6, 0xd1, 0x89);
+const RED: Color = Color::Rgb(0xe7, 0x82, 0x84);
+const YELLOW: Color = Color::Rgb(0xe5, 0xc8, 0x90);
+const MAUVE: Color = Color::Rgb(0xca, 0x9e, 0xe6);
+const PEACH: Color = Color::Rgb(0xef, 0x9f, 0x76);
+const LAVENDER: Color = Color::Rgb(0xba, 0xbb, 0xf1);
+
+fn base() -> Style {
+    Style::default().fg(TEXT).bg(BASE)
+}
+
+fn dim() -> Style {
+    Style::default().fg(SUBTEXT).bg(BASE)
+}
+
+fn button() -> Style {
+    Style::default().fg(TEXT).bg(SURFACE0)
+}
+
+pub fn tag_color(tag: &str) -> Color {
+    match tag {
+        "local" => GREEN,
+        "testing" => MAUVE,
+        "development" => BLUE,
+        "staging" => PEACH,
+        "production" => RED,
+        _ => OVERLAY,
+    }
+}
+
+fn safe_color(level: u8) -> Color {
+    match level {
+        0 => YELLOW,
+        1 => PEACH,
+        _ => GREEN,
+    }
+}
+
+/// Write text, clipped to the screen so a tiny terminal never indexes outside the buffer.
+fn put(f: &mut Frame, x: u16, y: u16, s: &str, max: usize, style: Style) {
+    let area = f.area();
+    if x >= area.right() || y >= area.bottom() {
+        return;
+    }
+    let room = (area.right() - x) as usize;
+    f.buffer_mut().set_stringn(x, y, s, max.min(room), style);
+}
+
+fn render_ta(f: &mut Frame, e: &ratatui_textarea::TextArea<'static>, r: Rect) {
+    let r = r.intersection(f.area());
+    if r.width > 0 && r.height > 0 {
+        f.render_widget(e, r);
+    }
+}
+
+fn fill(f: &mut Frame, r: Rect, style: Style) {
+    let area = r.intersection(f.area());
+    f.buffer_mut().set_style(area, style);
+}
+
+fn draw_buttons<T>(f: &mut Frame, placed: &[Placed<T>], style: Style) {
+    for p in placed {
+        put(f, p.rect.x, p.rect.y, &p.text, p.rect.width as usize, style);
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &App) {
+    let area = f.area();
+    fill(f, area, base());
+    match app.screen {
+        Screen::Connections => draw_connections(f, app),
+        Screen::Workspace => {
+            if let Some(ws) = &app.ws {
+                draw_workspace(f, app, ws);
+            }
+        }
+    }
+    if let Some(form) = &app.form {
+        draw_form(f, app, form);
+    }
+    if let Some(d) = &app.dialog {
+        draw_dialog(f, app, d);
+    }
+    if app.help {
+        draw_help(f, app);
+    }
+}
+
+// ---------------------------------------------------------------- connections
+
+fn draw_connections(f: &mut Frame, app: &App) {
+    let size = app.size;
+    let g = conn_geo(size);
+    let l = &app.list;
+    fill(f, Rect::new(0, 0, size.width, 1), Style::default().bg(MANTLE));
+    put(f, 1, 0, "蔵 Kura", 20, Style::default().fg(MAUVE).bg(MANTLE).add_modifier(Modifier::BOLD));
+    let note = app.busy.as_ref().map(|b| (b.clone(), false)).or_else(|| app.status.clone());
+    if let Some((msg, err)) = note {
+        let w = width(&msg).min(size.width.saturating_sub(14) as usize);
+        let text = truncate(&msg, w);
+        put(f, size.width.saturating_sub(w as u16 + 1), 0, &text, w, Style::default().fg(if err { RED } else { YELLOW }).bg(MANTLE));
+    }
+    put(f, 0, g.search.y, "/", 1, Style::default().fg(BLUE).bg(BASE));
+    let sr = Rect::new(2, g.search.y, size.width.saturating_sub(2), 1);
+    render_ta(f, &l.search.ta, sr);
+
+    let rows = l.rows();
+    let order = l.order();
+    if order.is_empty() {
+        let msg = if !l.loaded {
+            "Loading…"
+        } else if l.search.is_empty() {
+            "No saved connections. Press n to add one."
+        } else {
+            "No connection matches the search."
+        };
+        put(f, 2, g.list.y + 1, msg, size.width.saturating_sub(4) as usize, dim());
+    }
+    for (i, row) in rows.iter().skip(l.scroll).take(g.list.height as usize).enumerate() {
+        let y = g.list.y + i as u16;
+        match row {
+            ListRow::Header(name) => put(f, 1, y, &format!("▾ {name}"), size.width.saturating_sub(2) as usize, Style::default().fg(LAVENDER).bg(BASE).add_modifier(Modifier::BOLD)),
+            ListRow::Conn(p) => {
+                let it = &l.items[order[*p]];
+                let c = &it.conn;
+                let selected = *p == l.sel;
+                let bg = if selected { SURFACE1 } else { BASE };
+                fill(f, Rect::new(0, y, size.width, 1), Style::default().bg(bg));
+                let mark = if selected { "▸" } else { " " };
+                let dot = if it.connected { "●" } else { " " };
+                put(f, 0, y, mark, 1, Style::default().fg(BLUE).bg(bg));
+                put(f, 1, y, dot, 1, Style::default().fg(GREEN).bg(bg));
+                let tag_w = 13usize;
+                let tag_x = size.width.saturating_sub(tag_w as u16 + 1);
+                let name_w = if size.width < 70 { 22 } else { 26 }.min(tag_x.saturating_sub(4) as usize);
+                put(f, 3, y, &fit(&c.name, name_w), name_w, Style::default().fg(TEXT).bg(bg).add_modifier(Modifier::BOLD));
+                let target_x = 3 + name_w as u16 + 1;
+                if tag_x > target_x + 4 {
+                    let room = (tag_x - target_x - 1) as usize;
+                    // A path matters at its end, so a long one is cut from the left.
+                    let target = match c.driver.as_str() {
+                        "sqlite" => format!("sqlite  {}", truncate_left(&one_line(&c.file), room.saturating_sub(8))),
+                        d => format!("{d:<8}{}{}{}", c.host, c.port.map(|p| format!(":{p}")).unwrap_or_default(), if c.database.is_empty() { String::new() } else { format!("/{}", c.database) }),
+                    };
+                    put(f, target_x, y, &one_line(&target), room, Style::default().fg(SUBTEXT).bg(bg));
+                }
+                put(f, tag_x, y, &fit(&c.tag, tag_w), tag_w, Style::default().fg(tag_color(&c.tag)).bg(bg));
+            }
+        }
+    }
+    draw_buttons(f, &conn_buttons(g.bar), button());
+    let hint = "? help";
+    put(f, size.width.saturating_sub(hint.len() as u16 + 1), g.bar.y, hint, hint.len(), dim());
+}
+
+// ---------------------------------------------------------------- workspace
+
+fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
+    let size = app.size;
+    let g = geo(size, ws.left_user);
+    let c = &ws.conn.conn;
+    // top bar
+    fill(f, g.top, Style::default().bg(MANTLE));
+    let placed = top_buttons(g.top, ws.safe_label());
+    let name_room = placed.first().map_or(size.width, |p| p.rect.x).saturating_sub(1) as usize;
+    let mut x = 1u16;
+    put(f, x, 0, "● ", 2, Style::default().fg(GREEN).bg(MANTLE));
+    x += 2;
+    let tag = format!("[{}]", c.tag);
+    let name_w = name_room.saturating_sub(width(&tag) + 3);
+    let name = truncate(&c.name, name_w);
+    put(f, x, 0, &name, name_w, Style::default().fg(TEXT).bg(MANTLE).add_modifier(Modifier::BOLD));
+    x += width(&name) as u16 + 1;
+    if (x as usize) + width(&tag) <= name_room + 1 {
+        put(f, x, 0, &tag, width(&tag), Style::default().fg(tag_color(&c.tag)).bg(MANTLE));
+    }
+    for p in &placed {
+        let style = match p.id {
+            TopBtn::Safe => Style::default().fg(BASE).bg(safe_color(c.safe_mode)).add_modifier(Modifier::BOLD),
+            _ => button(),
+        };
+        put(f, p.rect.x, p.rect.y, &p.text, p.rect.width as usize, style);
+    }
+
+    // left pane
+    let focus_tables = ws.focus == Focus::Tables;
+    let head_style = Style::default().fg(if focus_tables { BLUE } else { SUBTEXT }).bg(BASE).add_modifier(Modifier::BOLD);
+    put(f, 1, g.left.y, &format!("Tables ({})", ws.tables.len()), g.left.width.saturating_sub(1) as usize, head_style);
+    for (i, t) in ws.tables.iter().skip(ws.tscroll).take(g.left.height.saturating_sub(1) as usize).enumerate() {
+        let y = g.left.y + 1 + i as u16;
+        let idx = ws.tscroll + i;
+        let sel = idx == ws.tsel;
+        let bg = if sel && focus_tables { SURFACE1 } else { BASE };
+        fill(f, Rect::new(g.left.x, y, g.left.width, 1), Style::default().bg(bg));
+        let icon = if t.kind == "view" { "◇" } else { "▦" };
+        let open = ws.tabs.iter().any(|tab| matches!(tab, Tab::Data(d) if d.entry == *t));
+        let fg = if open { BLUE } else if sel { TEXT } else { SUBTEXT };
+        put(f, 1, y, &format!("{icon} {}", t.label()), g.left.width.saturating_sub(1) as usize, Style::default().fg(fg).bg(bg));
+    }
+    for y in g.divider.y..g.divider.y + g.divider.height {
+        put(f, g.divider.x, y, "│", 1, Style::default().fg(if ws.drag { BLUE } else { SURFACE1 }).bg(BASE));
+    }
+
+    // tab bar
+    fill(f, g.tabbar, Style::default().bg(MANTLE));
+    let (hits, plus) = ws.tab_hits(g.tabbar);
+    for h in &hits {
+        let active = h.index == ws.active;
+        let style = if active { Style::default().fg(BLUE).bg(SURFACE1).add_modifier(Modifier::BOLD) } else { Style::default().fg(SUBTEXT).bg(MANTLE) };
+        let title = ws.tabs[h.index].title();
+        let pending = ws.tabs[h.index].pending() > 0;
+        fill(f, Rect::new(h.title.x, h.title.y, h.title.width + h.close.width, 1), style);
+        let shown = truncate(&title, 16);
+        put(f, h.title.x + 1, h.title.y, &shown, h.title.width.saturating_sub(1) as usize, style);
+        if pending {
+            put(f, h.title.x, h.title.y, "*", 1, Style::default().fg(YELLOW).bg(if active { SURFACE1 } else { MANTLE }));
+        }
+        put(f, h.close.x, h.close.y, "×", 1, style);
+    }
+    put(f, plus.x, plus.y, "[+ SQL]", plus.width as usize, button());
+
+    // content
+    match ws.tab() {
+        Some(Tab::Data(d)) => draw_data(f, g.content, d, ws.focus == Focus::Content),
+        Some(Tab::Sql(s)) => draw_sql(f, g.content, s, ws.focus == Focus::Content, &c.driver),
+        None => {
+            let lines = ["Pick a table on the left and press Enter,", "or press n for a SQL tab.", "", "Press ? for the keys."];
+            for (i, l) in lines.iter().enumerate() {
+                put(f, g.content.x + 2, g.content.y + 1 + i as u16, l, g.content.width.saturating_sub(3) as usize, dim());
+            }
+        }
+    }
+
+    // status line
+    fill(f, g.status, Style::default().bg(MANTLE));
+    let (text, style) = match &app.status {
+        Some((m, true)) => (m.clone(), Style::default().fg(RED).bg(MANTLE)),
+        Some((m, false)) => (m.clone(), Style::default().fg(YELLOW).bg(MANTLE)),
+        None => (hints(ws, size.width), Style::default().fg(SUBTEXT).bg(MANTLE)),
+    };
+    put(f, 1, g.status.y, &one_line(&text), size.width.saturating_sub(2) as usize, style);
+}
+
+/// The key hints for the focus, the longest wording that fits `w` columns.
+fn hints(ws: &Workspace, w: u16) -> String {
+    let options: &[&str] = if ws.focus == Focus::Tables {
+        &["Enter open · n SQL tab · ^T Safe Mode · d disconnect · ? help", "Enter open · n SQL · ^T safe · ? help"]
+    } else {
+        match ws.tab() {
+            Some(Tab::Data(d)) if d.editor.is_some() => &["Enter apply · Esc cancel · Ctrl+N NULL · ^S commit", "Enter apply · Esc cancel"],
+            Some(Tab::Data(d)) if d.filter_edit.is_some() => &["column op value [&& …] · Enter apply · Esc cancel", "Enter apply · Esc cancel"],
+            Some(Tab::Data(_)) => &[
+                "Enter edit · + add · - del · u undo · o sort · f filter · [ ] page · ^S commit · ^Z discard · ? help",
+                "Enter edit · o sort · f filter · ^S commit · ? help",
+                "^S commit · ? help",
+            ],
+            // In the editor `?` is text, so the hint names F1, and Ctrl+W belongs to the editor.
+            Some(Tab::Sql(t)) if t.focus == SqlFocus::Editor => &[
+                "^R/F5 run · ^G/F6 run all · Tab pane · Esc tables · ^T Safe Mode · F1 help",
+                "^R run · ^G all · Tab pane · ^T safe · F1 help",
+                "^R run · F1 help",
+            ],
+            Some(Tab::Sql(_)) => &[
+                "^R/F5 run · ^G/F6 run all · Tab pane · Esc editor · ^T Safe Mode · ^W close · ? help",
+                "^R run · ^G all · Tab pane · ^T safe · ? help",
+                "^R run · ? help",
+            ],
+            None => &["n new SQL tab · ? help"],
+        }
+    };
+    let room = w.saturating_sub(2) as usize;
+    options.iter().find(|o| width(o) <= room).unwrap_or(&options[options.len() - 1]).to_string()
+}
+
+fn draw_data(f: &mut Frame, content: Rect, d: &DataTab, focused: bool) {
+    let g = data_geo(content);
+    let (one, two) = data_buttons(&g, d.pending());
+    fill(f, g.tb1, Style::default().bg(BASE));
+    draw_buttons(f, &one, button());
+    draw_buttons(f, &two, button());
+    for p in &two {
+        if p.id == DBtn::Commit && d.pending() > 0 {
+            put(f, p.rect.x, p.rect.y, &p.text, p.rect.width as usize, Style::default().fg(BASE).bg(GREEN).add_modifier(Modifier::BOLD));
+        }
+    }
+    let fr = filter_rect(&g);
+    if let Some(e) = &d.filter_edit {
+        fill(f, fr, Style::default().bg(SURFACE0));
+        put(f, fr.x, fr.y, "filter:", 7, Style::default().fg(YELLOW).bg(SURFACE0));
+        render_ta(f, &e.ta, Rect::new(fr.x + 8, fr.y, fr.width.saturating_sub(8), 1));
+    } else if !d.filter_text.is_empty() {
+        let room = fr.width.saturating_sub(1) as usize;
+        put(f, fr.x.saturating_sub(0), fr.y, &truncate(&format!("⏷ {}", d.filter_text), room), room, Style::default().fg(YELLOW).bg(BASE));
+    }
+    // grid
+    if let Some(e) = &d.error {
+        put(f, g.grid.x + 1, g.grid.y + 1, &one_line(e), g.grid.width.saturating_sub(2) as usize, Style::default().fg(RED).bg(BASE));
+    } else if d.loading && d.columns.is_empty() {
+        put(f, g.grid.x + 1, g.grid.y + 1, "Loading…", 10, dim());
+    } else {
+        let headers: Vec<String> = d.columns.iter().map(|c| c.name.clone()).collect();
+        let sort = d.sort.as_ref().map(|(n, desc)| (n.as_str(), *desc));
+        let cur = d.cur;
+        let pk: Vec<bool> = d.columns.iter().map(|c| c.primary_key).collect();
+        draw_grid(
+            f,
+            g.grid,
+            &Grid { headers: &headers, widths: &d.widths, col_off: d.col_off, row_off: d.row_off, nrows: d.vrows(), gutter: d.gutter(), sort, pk: &pk },
+            &|r, c| {
+                let v = d.cell(r, c);
+                let mut st = Style::default().fg(TEXT).bg(BASE);
+                if r >= d.rows.len() {
+                    st = st.fg(GREEN);
+                }
+                if d.is_edited(r, c) {
+                    st = st.fg(YELLOW).add_modifier(Modifier::BOLD);
+                }
+                if d.deleted.contains(&r) {
+                    st = st.fg(RED).add_modifier(Modifier::CROSSED_OUT);
+                }
+                if focused && cur == (r, c) {
+                    st = st.bg(BLUE).fg(BASE);
+                } else if cur.0 == r {
+                    st = st.bg(SURFACE0);
+                }
+                (v, st)
+            },
+        );
+        if let Some(ed) = &d.editor {
+            let gutter = d.gutter();
+            if let Some((_, cx, w)) = visible_cols(&d.widths, d.col_off, g.grid.width.saturating_sub(gutter)).into_iter().find(|(i, _, _)| *i == ed.col) {
+                if ed.row >= d.row_off && ed.row < d.row_off + g.grid.height.saturating_sub(1) as usize {
+                    let x = g.grid.x + gutter + cx;
+                    let y = g.grid.y + 1 + (ed.row - d.row_off) as u16;
+                    let right = g.grid.x + g.grid.width;
+                    let ew = w.max(24).min(right.saturating_sub(x));
+                    let r = Rect::new(x, y, ew, 1);
+                    fill(f, r, Style::default().bg(SURFACE1).fg(TEXT));
+                    if ed.null {
+                        put(f, x, y, "NULL (type to replace)", ew as usize, Style::default().fg(OVERLAY).bg(SURFACE1).add_modifier(Modifier::ITALIC));
+                    } else {
+                        render_ta(f, &ed.le.ta, r);
+                    }
+                }
+            }
+        }
+    }
+
+    // footer
+    fill(f, g.footer, Style::default().bg(BASE));
+    let text = if d.loading {
+        "Loading…".to_string()
+    } else if d.columns.is_empty() {
+        String::new()
+    } else {
+        let first = d.page * d.page_size + 1;
+        let last = d.page * d.page_size + d.rows.len() as u64;
+        let range = if d.rows.is_empty() { "no rows".to_string() } else { format!("rows {first}-{last} of {}", d.total) };
+        let col = d.columns.get(d.cur.1).map(|c| format!("{} {} · ", c.name, c.data_type)).unwrap_or_default();
+        format!("{col}page {}/{} · {range} · {}", d.page + 1, d.pages(), one_line(&d.sql))
+    };
+    put(f, g.footer.x + 1, g.footer.y, &text, g.footer.width.saturating_sub(1) as usize, dim());
+}
+
+struct Grid<'a> {
+    headers: &'a [String],
+    widths: &'a [u16],
+    col_off: usize,
+    row_off: usize,
+    nrows: usize,
+    gutter: u16,
+    sort: Option<(&'a str, bool)>,
+    pk: &'a [bool],
+}
+
+/// Header row plus as many data rows as fit. `cell` gives the text and style of one cell.
+fn draw_grid(f: &mut Frame, area: Rect, g: &Grid, cell: &dyn Fn(usize, usize) -> (Option<String>, Style)) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let cols = visible_cols(g.widths, g.col_off, area.width.saturating_sub(g.gutter));
+    let hs = Style::default().fg(BLUE).bg(SURFACE0).add_modifier(Modifier::BOLD);
+    fill(f, Rect::new(area.x, area.y, area.width, 1), hs);
+    put(f, area.x, area.y, "#", g.gutter as usize, hs);
+    for (c, cx, w) in &cols {
+        let name = &g.headers[*c];
+        let mark = match g.sort {
+            Some((n, desc)) if n == name => if desc { " ▼" } else { " ▲" },
+            _ => "",
+        };
+        let key = if g.pk.get(*c).copied().unwrap_or(false) { "⚷ " } else { "" };
+        put(f, area.x + g.gutter + cx, area.y, &fit(&format!("{key}{name}{mark}"), *w as usize), *w as usize, hs);
+    }
+    for i in 0..(area.height - 1) as usize {
+        let r = g.row_off + i;
+        if r >= g.nrows {
+            break;
+        }
+        let y = area.y + 1 + i as u16;
+        put(f, area.x, y, &format!("{:>w$}", r + 1, w = g.gutter as usize - 1), g.gutter as usize, dim());
+        for (c, cx, w) in &cols {
+            let (v, st) = cell(r, *c);
+            let (text, st) = match v {
+                Some(s) => (one_line(&s), st),
+                None => ("NULL".to_string(), st.add_modifier(Modifier::ITALIC).fg(if st.fg == Some(TEXT) { OVERLAY } else { st.fg.unwrap_or(OVERLAY) })),
+            };
+            let x = area.x + g.gutter + cx;
+            put(f, x, y, &fit(&text, *w as usize), *w as usize, st);
+        }
+    }
+}
+
+fn draw_sql(f: &mut Frame, content: Rect, s: &SqlTab, focused: bool, driver: &str) {
+    let g = sql_geo(content);
+    let (run, nav) = sql_buttons(&g, s.results.len());
+    fill(f, g.toolbar, Style::default().bg(BASE));
+    draw_buttons(f, &run, Style::default().fg(BASE).bg(GREEN).add_modifier(Modifier::BOLD));
+    let right = if s.running { "running…".to_string() } else { driver.to_string() };
+    let rw = width(&right) as u16;
+    put(f, (g.toolbar.x + g.toolbar.width).saturating_sub(rw + 1), g.toolbar.y, &right, rw as usize, Style::default().fg(if s.running { YELLOW } else { OVERLAY }).bg(BASE));
+    fill(f, g.editor, Style::default().bg(MANTLE));
+    render_ta(f, &s.ta, g.editor);
+    if focused && s.focus == SqlFocus::Editor {
+        // the cursor is drawn by the textarea itself
+    }
+    // result header
+    fill(f, g.res_head, Style::default().bg(SURFACE0));
+    let head_style = Style::default().fg(if focused && s.focus == SqlFocus::Results { BLUE } else { SUBTEXT }).bg(SURFACE0);
+    let info = if s.running {
+        "Running…".to_string()
+    } else if let Some(e) = &s.error {
+        let _ = e;
+        "Error".to_string()
+    } else if !s.ran {
+        "Results".to_string()
+    } else if let Some(r) = s.results.get(s.active) {
+        let rows = if r.columns.is_empty() { format!("{} row(s) affected", r.affected) } else { format!("{} row(s){}", r.rows.len(), if r.truncated { ", first 10,000 shown" } else { "" }) };
+        format!("Result {}/{} · {rows} · {} ms", s.active + 1, s.results.len(), s.ms)
+    } else {
+        format!("Done · {} ms", s.ms)
+    };
+    let x0 = if nav.is_empty() { g.res_head.x + 1 } else { g.res_head.x + 8 };
+    put(f, x0, g.res_head.y, &info, (g.res_head.x + g.res_head.width).saturating_sub(x0) as usize, head_style);
+    draw_buttons(f, &nav, button());
+    if let Some(e) = &s.error {
+        let lines = wrap(std::slice::from_ref(e), g.res_grid.width.saturating_sub(2) as usize);
+        for (i, l) in lines.iter().take(g.res_grid.height as usize).enumerate() {
+            put(f, g.res_grid.x + 1, g.res_grid.y + i as u16, l, g.res_grid.width as usize, Style::default().fg(RED).bg(BASE));
+        }
+    } else if let Some(r) = s.results.get(s.active) {
+        if r.columns.is_empty() {
+            put(f, g.res_grid.x + 1, g.res_grid.y, &format!("{} row(s) affected", r.affected), g.res_grid.width as usize, Style::default().fg(GREEN).bg(BASE));
+        } else {
+            let gutter = digits(r.rows.len()) + 1;
+            draw_grid(
+                f,
+                g.res_grid,
+                &Grid { headers: &r.columns, widths: &s.widths[s.active], col_off: s.col_off, row_off: s.row_off, nrows: r.rows.len(), gutter, sort: None, pk: &[] },
+                &|row, c| (r.rows[row].get(c).cloned().flatten(), base()),
+            );
+        }
+    } else if !s.ran {
+        put(f, g.res_grid.x + 1, g.res_grid.y, "F5 runs the statement at the cursor (or the selection), F6 runs everything.", g.res_grid.width.saturating_sub(1) as usize, dim());
+    }
+}
+
+// ---------------------------------------------------------------- overlays
+
+fn boxed(f: &mut Frame, r: Rect, title: &str, border: Color) {
+    f.render_widget(Clear, r.intersection(f.area()));
+    fill(f, r, Style::default().bg(MANTLE).fg(TEXT));
+    let st = Style::default().fg(border).bg(MANTLE);
+    let w = r.width as usize;
+    if w < 2 || r.height < 2 {
+        return;
+    }
+    put(f, r.x, r.y, &format!("┌{}┐", "─".repeat(w - 2)), w, st);
+    for y in r.y + 1..r.y + r.height - 1 {
+        put(f, r.x, y, "│", 1, st);
+        put(f, r.x + r.width - 1, y, "│", 1, st);
+    }
+    put(f, r.x, r.y + r.height - 1, &format!("└{}┘", "─".repeat(w - 2)), w, st);
+    put(f, r.x + 2, r.y, &format!(" {title} "), w.saturating_sub(4), st.add_modifier(Modifier::BOLD));
+}
+
+fn draw_review(f: &mut Frame, app: &App, d: &Dialog) {
+    let Dialog::Review { conn, statements, yes, scroll, .. } = d else { return };
+    let v = review_view(app.size, conn, statements, yes, *scroll);
+    boxed(f, v.outer, "Safe Mode: confirm", YELLOW);
+    let inner = v.outer.width.saturating_sub(4) as usize;
+    let x = v.outer.x + 2;
+    for (i, l) in v.head.iter().enumerate() {
+        put(f, x, v.outer.y + 1 + i as u16, l, inner, Style::default().fg(YELLOW).bg(MANTLE).add_modifier(Modifier::BOLD));
+    }
+    for (i, l) in v.rows.iter().enumerate() {
+        put(f, x, v.body_y + i as u16, l, inner, Style::default().fg(TEXT).bg(MANTLE));
+    }
+    if let Some(n) = v.more {
+        put(f, x, v.body_y + v.rows.len() as u16, &format!("… and {n} more (scroll)"), inner, Style::default().fg(YELLOW).bg(MANTLE));
+    }
+    put(f, x, v.hint_y, &format!("y or click [{yes}] = run · Esc = cancel"), inner, Style::default().fg(SUBTEXT).bg(MANTLE));
+    draw_buttons(f, &v.buttons, button());
+}
+
+fn draw_dialog(f: &mut Frame, app: &App, d: &Dialog) {
+    if let Dialog::Review { .. } = d {
+        return draw_review(f, app, d);
+    }
+    let g = dialog_geo(app.size, d);
+    match d {
+        Dialog::Message { title, .. } => boxed(f, g.outer, title, RED),
+        Dialog::Confirm { title, .. } => boxed(f, g.outer, title, YELLOW),
+        Dialog::Review { .. } => {}
+        Dialog::Safe { .. } => boxed(f, g.outer, "Safe Mode", BLUE),
+    }
+    let inner = g.outer.width.saturating_sub(4) as usize;
+    for (i, l) in g.text.iter().enumerate() {
+        put(f, g.outer.x + 2, g.outer.y + 1 + i as u16, l, inner, Style::default().fg(TEXT).bg(MANTLE));
+    }
+    if let Dialog::Safe { sel } = d {
+        let labels = ["0  Off: run anything", "1  Ask: confirm every change", "2  Read-only: refuse changes"];
+        let current = app.ws.as_ref().map_or(0, |w| w.conn.conn.safe_mode);
+        for (level, label) in labels.iter().enumerate() {
+            let r = safe_option_rect(g.outer, level as u8);
+            let on = *sel as usize == level;
+            let bg = if on { SURFACE1 } else { MANTLE };
+            fill(f, r, Style::default().bg(bg));
+            let now = if level as u8 == current { " (current)" } else { "" };
+            put(f, r.x + 1, r.y, &format!("{}{label}{now}", if on { "▸ " } else { "  " }), r.width.saturating_sub(1) as usize, Style::default().fg(safe_color(level as u8)).bg(bg));
+        }
+    }
+    draw_buttons(f, &g.buttons, button());
+}
+
+fn draw_form(f: &mut Frame, app: &App, form: &ConnForm) {
+    let g = form_geo(app.size, form);
+    boxed(f, g.outer, if form.id.is_some() { "Edit connection" } else { "New connection" }, BLUE);
+    let cur = form.current();
+    for (field, row) in form.fields().into_iter().zip(&g.rows) {
+        let on = field == cur;
+        let bg = if on { SURFACE0 } else { MANTLE };
+        fill(f, *row, Style::default().bg(bg));
+        put(f, row.x + 1, row.y, field.label(), 13, Style::default().fg(if on { BLUE } else { SUBTEXT }).bg(bg));
+        let vw = (row.x + row.width).saturating_sub(g.value_x);
+        let selector = match field {
+            Field::Driver => Some(format!("‹ {} ›", ["sqlite", "postgres", "mysql"][form.driver])),
+            Field::Tag => Some(format!("‹ {} ›", TAGS[form.tag])),
+            Field::Safe => Some(format!("‹ {} ›", ["off", "ask before changes", "read-only"][form.safe as usize])),
+            Field::Ssl => Some(if form.ssl { "[x] require TLS".into() } else { "[ ] require TLS".into() }),
+            Field::ClearPassword => Some(if form.clear_pw { "[x] remove the saved password".into() } else { "[ ] keep (leave Password empty)".into() }),
+            _ => None,
+        };
+        if let Some(text) = selector {
+            put(f, g.value_x, row.y, &text, vw as usize, Style::default().fg(TEXT).bg(bg));
+        } else if let Some(e) = form.edit_ref(field) {
+            let r = Rect::new(g.value_x, row.y, vw, 1);
+            if e.is_empty() && !on {
+                let hint = match field {
+                    Field::Password if form.has_pw => "(unchanged)",
+                    Field::Port => ["", "5432", "3306"][form.driver],
+                    Field::Host => "127.0.0.1",
+                    Field::Name => "(from host or file)",
+                    Field::File => "/path/to/file.sqlite",
+                    _ => "",
+                };
+                put(f, g.value_x, row.y, hint, vw as usize, Style::default().fg(OVERLAY).bg(bg));
+            } else {
+                render_ta(f, &e.ta, r);
+            }
+        }
+    }
+    if let Some((m, err)) = &form.message {
+        put(f, g.message.x + 1, g.message.y, &one_line(m), g.message.width.saturating_sub(2) as usize, Style::default().fg(if *err { RED } else { GREEN }).bg(MANTLE));
+    }
+    draw_buttons(f, &g.buttons, button());
+    let hint = "↑↓ field · ←→ change · Enter save";
+    let hx = (g.outer.x + g.outer.width).saturating_sub(width(hint) as u16 + 2);
+    if hx > g.buttons.last().map_or(0, |b| b.rect.x + b.rect.width) {
+        put(f, hx, g.message.y + 1, hint, width(hint), Style::default().fg(OVERLAY).bg(MANTLE));
+    }
+}
+
+pub const HELP: &[&str] = &[
+    "Connections",
+    "  ↑ ↓ move   Enter connect   / search   n new   e edit   d delete   q quit",
+    "Workspace",
+    "  Tab  next pane    F7 F8  previous/next tab    x  close tab    n  new SQL tab",
+    "  s, F4 or Ctrl+T  Safe Mode    d or F3  disconnect    ?  this help (F1 in a text field)",
+    "  Ctrl+W  close tab (outside text fields; asks if a SQL tab has text)    Ctrl+PgUp/PgDn  previous/next tab (same as F7/F8)",
+    "Data tab",
+    "  arrows move    Enter or e  edit cell (Ctrl+N NULL, Alt+Enter newline)",
+    "  +  add row    -  delete row    u  undo cell/row    o  sort by column",
+    "  f  filter (column op value && …)    [ ]  page    r  reload",
+    "  Ctrl+S  commit    Ctrl+Z  discard (asks first)",
+    "SQL tab",
+    "  F5 or Ctrl+R  run statement at cursor or selection    F6 or Ctrl+G  run all",
+    "  In the editor and other text fields Ctrl+A/E/W/K/U edit the text",
+    "  Safe Mode review: y or click Run runs it, Esc cancels, arrows scroll",
+    "  Tab  editor / results / tables    Esc  leave the editor",
+    "Mouse",
+    "  click selects or opens    double-click edits a cell    click a header to sort",
+    "  wheel scrolls    drag the divider between the panes",
+    "  Click Safe: … in the top bar to change Safe Mode",
+    "To select text with the mouse, hold Shift (Option in some macOS",
+    "terminals) while you drag.",
+    "Ctrl+C quits from anywhere.",
+];
+
+fn draw_help(f: &mut Frame, app: &App) {
+    let w = app.size.width.saturating_sub(2).min(84);
+    let lines = wrap(&HELP.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), w.saturating_sub(4) as usize);
+    let h = (lines.len() as u16 + 3).min(app.size.height);
+    let r = centered(app.size, w, h);
+    let room = r.height.saturating_sub(2) as usize;
+    let scroll = app.help_scroll.min(lines.len().saturating_sub(room));
+    let title = if lines.len() > room { "Keys · ↑↓ scroll · other key closes" } else { "Keys · any key closes" };
+    boxed(f, r, title, BLUE);
+    for (i, l) in lines.iter().skip(scroll).take(room).enumerate() {
+        let head = !l.starts_with(' ');
+        let st = if head { Style::default().fg(LAVENDER).bg(MANTLE).add_modifier(Modifier::BOLD) } else { Style::default().fg(TEXT).bg(MANTLE) };
+        put(f, r.x + 2, r.y + 1 + i as u16, l, r.width.saturating_sub(4) as usize, st);
+    }
+}

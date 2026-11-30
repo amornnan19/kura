@@ -11,14 +11,41 @@ use tokio::sync::RwLock;
 
 /// Why an operation failed. `needs_confirm` carries the SQL a Safe Mode level 1 connection
 /// wants confirmed before it runs.
+#[derive(Debug, Clone)]
 pub struct CoreError {
     pub message: String,
     pub needs_confirm: Option<Vec<String>>,
 }
 
-impl<E: std::fmt::Display> From<E> for CoreError {
-    fn from(e: E) -> Self {
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl CoreError {
+    fn plain(e: impl std::fmt::Display) -> Self {
         CoreError { message: e.to_string(), needs_confirm: None }
+    }
+}
+
+impl From<anyhow::Error> for CoreError {
+    fn from(e: anyhow::Error) -> Self {
+        CoreError::plain(e)
+    }
+}
+
+impl From<sqlx::Error> for CoreError {
+    fn from(e: sqlx::Error) -> Self {
+        CoreError::plain(e)
+    }
+}
+
+impl From<serde_json::Error> for CoreError {
+    fn from(e: serde_json::Error) -> Self {
+        CoreError::plain(e)
     }
 }
 
@@ -195,7 +222,9 @@ impl Core {
 
     /// Drop the connection's read-only pool, if one is open.
     async fn close_ro(&self, id: &str) {
-        if let Some(p) = self.sessions_ro.write().await.remove(id) {
+        // Take it out first: the lock must not be held while the pool closes (that waits for running queries).
+        let removed = self.sessions_ro.write().await.remove(id);
+        if let Some(p) = removed {
             close_pool(p).await;
         }
     }
@@ -257,7 +286,9 @@ impl Core {
             Ok(())
         })?;
         // Settings changed: the next open uses them.
-        if let Some(p) = self.sessions.write().await.remove(id) {
+        // Take it out first: the lock must not be held while the pool closes (that waits for running queries).
+        let removed = self.sessions.write().await.remove(id);
+        if let Some(p) = removed {
             close_pool(p).await;
         }
         self.close_ro(id).await;
@@ -269,7 +300,9 @@ impl Core {
             saved.connections.retain(|c| c.id != id);
             Ok(())
         })?;
-        if let Some(p) = self.sessions.write().await.remove(id) {
+        // Take it out first: the lock must not be held while the pool closes (that waits for running queries).
+        let removed = self.sessions.write().await.remove(id);
+        if let Some(p) = removed {
             close_pool(p).await;
         }
         self.close_ro(id).await;
@@ -336,7 +369,9 @@ impl Core {
     }
 
     pub async fn close_session(&self, id: &str) -> CoreResult {
-        if let Some(p) = self.sessions.write().await.remove(id) {
+        // Take it out first: the lock must not be held while the pool closes (that waits for running queries).
+        let removed = self.sessions.write().await.remove(id);
+        if let Some(p) = removed {
             close_pool(p).await;
         }
         self.close_ro(id).await;
@@ -581,6 +616,69 @@ mod tests {
         let v = public_connection(&without);
         assert!(v.get("password").is_none());
         assert_eq!(v["has_password"], json!(false));
+    }
+
+    #[test]
+    fn core_error_is_a_std_error_that_shows_its_message() {
+        let e: Box<dyn std::error::Error> = Box::new(CoreError::from(anyhow::anyhow!("no luck")));
+        assert_eq!(e.to_string(), "no luck");
+        let from_json = CoreError::from(serde_json::from_str::<Value>("{").unwrap_err());
+        assert!(from_json.message.contains("EOF"), "{}", from_json.message);
+        assert!(from_json.needs_confirm.is_none());
+        assert!(CoreError::from(sqlx::Error::RowNotFound).message.contains("no rows"));
+    }
+
+    /// Disconnecting a connection that is still running a query used to hold the session map's
+    /// write lock until that query ended, freezing every other connection meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closing_a_busy_connection_does_not_block_the_others() {
+        let dir = std::env::temp_dir().join(format!("kura-core-{}", uuid::Uuid::new_v4()));
+        let st = store::Store::new(dir.clone()).unwrap();
+        let b = seed_demo(&st).await.unwrap();
+        let core = std::sync::Arc::new(Core::new(st));
+        let file = dir.join("slow.sqlite");
+        std::fs::write(&file, b"").unwrap();
+        let a = core.create_connection(store::Connection { driver: "sqlite".into(), file: file.to_string_lossy().into_owned(), ..Default::default() }).await.unwrap()["id"].as_str().unwrap().to_string();
+        // The scenario needs the close to be waiting on a running query. On a loaded machine the
+        // timing can miss (the query not started yet, or already over), so it is tried again.
+        let mut proven = false;
+        for _attempt in 0..6 {
+            core.open_session(&a).await.unwrap();
+            let slow = {
+                let core = core.clone();
+                let a = a.clone();
+                tokio::spawn(async move {
+                    core.run_query(&a, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10000000) SELECT count(*) FROM c", false).await
+                })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let closer = {
+                let core = core.clone();
+                let a = a.clone();
+                tokio::spawn(async move { core.close_session(&a).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if slow.is_finished() || closer.is_finished() {
+                let _ = slow.await;
+                let _ = closer.await;
+                continue;
+            }
+            // The close is waiting for the query: nothing else may wait with it.
+            let t = Instant::now();
+            core.list_connections().await.unwrap();
+            let listed = t.elapsed();
+            let t = Instant::now();
+            core.open_session(&b).await.unwrap();
+            let opened = t.elapsed();
+            assert!(listed < std::time::Duration::from_millis(500), "list_connections took {listed:?}");
+            assert!(opened < std::time::Duration::from_millis(500), "open_session took {opened:?}");
+            let _ = slow.await;
+            let _ = closer.await;
+            proven = true;
+            break;
+        }
+        assert!(proven, "the close never waited on the running query, so nothing was checked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

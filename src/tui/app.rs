@@ -1,0 +1,1254 @@
+//! The state machine behind the terminal UI. `App::handle` turns a terminal event into the
+//! `Action`s the runner should perform; `App::on_msg` folds a finished action back in.
+//! Neither touches the terminal or the database, so both are tested with plain values.
+
+use super::model::*;
+use super::widgets::*;
+use super::workspace::Workspace;
+use crate::core::CoreError;
+use crate::store::Connection;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use std::time::{Duration, Instant};
+
+pub const TAGS: [&str; 5] = ["local", "testing", "development", "staging", "production"];
+const DRIVERS: [&str; 3] = ["sqlite", "postgres", "mysql"];
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// Something the runner must do with `Core`.
+#[derive(Debug)]
+pub enum Action {
+    Quit,
+    LoadConnections,
+    Connect(String),
+    Disconnect(String),
+    SaveConnection { id: Option<String>, conn: Connection, clear_password: bool },
+    TestConnection(Connection),
+    DeleteConnection(String),
+    SetSafeMode { gen: u64, id: String, level: u8 },
+    /// Re-read one saved connection (its Safe Mode, name and tag may have changed elsewhere).
+    RefreshConn { gen: u64, epoch: u64, id: String },
+    LoadPage { gen: u64, conn: String, tab: u64, seq: u64, entry: TableEntry, page: u64, sort: Option<(String, bool)>, filters: Vec<FilterSpec> },
+    Commit { gen: u64, conn: String, tab: u64, seq: u64, schema: String, table: String, changes: Vec<ChangeSpec>, confirmed: bool },
+    RunSql { gen: u64, conn: String, tab: u64, seq: u64, sql: String, confirmed: bool },
+}
+
+/// What a finished `Action` brings back.
+#[derive(Debug)]
+pub enum Msg {
+    Connections(Result<ConnList, CoreError>),
+    Opened(Result<Opened, CoreError>),
+    Saved(Result<(), CoreError>),
+    Tested(Result<Tested, CoreError>),
+    Deleted(Result<(), CoreError>),
+    Closed,
+    Failed(String),
+    Safe { gen: u64, res: Result<SafeSet, CoreError> },
+    ConnInfo { gen: u64, epoch: u64, res: Result<Option<ConnItem>, CoreError> },
+    Page { gen: u64, tab: u64, seq: u64, res: Result<Page, CoreError> },
+    Committed { gen: u64, tab: u64, seq: u64, res: Result<Committed, CoreError> },
+    Query { gen: u64, tab: u64, seq: u64, res: Result<QueryOutcome, CoreError> },
+}
+
+/// What a confirmation dialog does on "yes".
+#[derive(Debug, Clone, PartialEq)]
+pub enum Then {
+    /// The changes are those the review dialog listed.
+    Commit { tab: u64, changes: Vec<ChangeSpec> },
+    RunSql(u64, String),
+    Discard(u64),
+    CloseTab(u64),
+    DeleteConn(String),
+    Disconnect,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dialog {
+    Message { title: String, lines: Vec<String> },
+    Confirm { title: String, lines: Vec<String>, yes: String, then: Then },
+    /// Safe Mode's list of statements before they run. It arrives asynchronously, so Enter
+    /// (which the user may have been pressing for something else) does not confirm it.
+    Review { conn: String, statements: Vec<String>, yes: String, then: Then, scroll: usize },
+    Safe { sel: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DlgBtn {
+    Yes,
+    No,
+    Ok,
+}
+
+/// Side effects a screen asks for while handling one input.
+#[derive(Default)]
+pub struct Fx {
+    pub actions: Vec<Action>,
+    pub status: Option<(String, bool)>,
+    pub dialog: Option<Dialog>,
+    pub help: bool,
+    pub disconnect: bool,
+}
+
+impl Fx {
+    pub fn note(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), false));
+    }
+    pub fn warn(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), true));
+    }
+}
+
+// ---------------------------------------------------------------- connections screen
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CBtn {
+    Connect,
+    New,
+    Edit,
+    Delete,
+    Quit,
+}
+
+pub struct ConnGeo {
+    pub search: Rect,
+    pub list: Rect,
+    pub bar: Rect,
+}
+
+pub fn conn_geo(size: Rect) -> ConnGeo {
+    let h = size.height;
+    ConnGeo {
+        search: Rect::new(0, 1.min(h), size.width, 1.min(h.saturating_sub(1))),
+        list: Rect::new(0, 2.min(h), size.width, h.saturating_sub(3)),
+        bar: Rect::new(0, h.saturating_sub(1), size.width, 1.min(h)),
+    }
+}
+
+pub fn conn_buttons(bar: Rect) -> Vec<Placed<CBtn>> {
+    buttons(
+        bar.x + 1,
+        bar.y,
+        bar.x + bar.width,
+        &[("Connect", CBtn::Connect), ("New n", CBtn::New), ("Edit e", CBtn::Edit), ("Delete d", CBtn::Delete), ("Quit q", CBtn::Quit)],
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListRow {
+    Header(String),
+    /// Position in `ConnScreen::order`.
+    Conn(usize),
+}
+
+pub struct ConnScreen {
+    pub items: Vec<ConnItem>,
+    pub groups: Vec<String>,
+    pub sel: usize,
+    pub scroll: usize,
+    pub search: LineEdit,
+    pub searching: bool,
+    pub loaded: bool,
+}
+
+impl ConnScreen {
+    fn new() -> Self {
+        let mut search = LineEdit::new("");
+        search.ta.set_placeholder_text("press / to search by name, host, tag or group");
+        ConnScreen { items: Vec::new(), groups: Vec::new(), sel: 0, scroll: 0, search, searching: false, loaded: false }
+    }
+
+    fn matches(c: &ConnItem, q: &str) -> bool {
+        let c = &c.conn;
+        [&c.name, &c.host, &c.file, &c.database, &c.tag, &c.group, &c.driver].iter().any(|f| f.to_lowercase().contains(q))
+    }
+
+    /// Indexes into `items` in the order they are listed: ungrouped first, then by group.
+    pub fn order(&self) -> Vec<usize> {
+        self.flat()
+    }
+
+    fn flat(&self) -> Vec<usize> {
+        let q = self.search.text().trim().to_lowercase();
+        let ok = |i: usize| q.is_empty() || Self::matches(&self.items[i], &q);
+        let mut out: Vec<usize> = (0..self.items.len()).filter(|i| ok(*i) && self.items[*i].conn.group.is_empty()).collect();
+        for g in self.group_names() {
+            out.extend((0..self.items.len()).filter(|i| ok(*i) && self.items[*i].conn.group == g));
+        }
+        out
+    }
+
+    fn group_names(&self) -> Vec<String> {
+        let mut names = self.groups.clone();
+        for c in &self.items {
+            if !c.conn.group.is_empty() && !names.contains(&c.conn.group) {
+                names.push(c.conn.group.clone());
+            }
+        }
+        names
+    }
+
+    /// The listed rows: group headers and connections (positions in `flat()`).
+    pub fn rows(&self) -> Vec<ListRow> {
+        let flat = self.order();
+        let mut rows = Vec::new();
+        let mut last: Option<&str> = Some("");
+        for (p, i) in flat.iter().enumerate() {
+            let g = self.items[*i].conn.group.as_str();
+            if last != Some(g) {
+                rows.push(ListRow::Header(g.to_string()));
+                last = Some(g);
+            }
+            rows.push(ListRow::Conn(p));
+        }
+        rows
+    }
+
+    pub fn selected(&self) -> Option<&ConnItem> {
+        self.order().get(self.sel).map(|i| &self.items[*i])
+    }
+
+    /// Row index (in `rows()`) of the selected connection.
+    fn sel_row(&self) -> usize {
+        self.rows().iter().position(|r| *r == ListRow::Conn(self.sel)).unwrap_or(0)
+    }
+
+    fn ensure_visible(&mut self, height: usize) {
+        let n = self.order().len();
+        self.sel = self.sel.min(n.saturating_sub(1));
+        if height == 0 {
+            return;
+        }
+        let row = self.sel_row();
+        if row < self.scroll {
+            // Show the group header above the first connection of a group too.
+            if row > 0 && matches!(self.rows().get(row - 1), Some(ListRow::Header(_))) {
+                self.scroll = row - 1;
+            } else {
+                self.scroll = row;
+            }
+        } else if row >= self.scroll + height {
+            self.scroll = row + 1 - height;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- connection form
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Field {
+    Driver,
+    Name,
+    Host,
+    Port,
+    User,
+    Password,
+    Database,
+    File,
+    Ssl,
+    ClearPassword,
+    Tag,
+    Group,
+    Safe,
+}
+
+impl Field {
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Driver => "Driver",
+            Field::Name => "Name",
+            Field::Host => "Host",
+            Field::Port => "Port",
+            Field::User => "User",
+            Field::Password => "Password",
+            Field::Database => "Database",
+            Field::File => "File",
+            Field::Ssl => "TLS",
+            Field::ClearPassword => "Saved password",
+            Field::Tag => "Tag",
+            Field::Group => "Group",
+            Field::Safe => "Safe Mode",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FBtn {
+    Save,
+    Test,
+    Cancel,
+}
+
+pub struct ConnForm {
+    pub id: Option<String>,
+    pub driver: usize,
+    pub tag: usize,
+    pub safe: u8,
+    pub ssl: bool,
+    pub clear_pw: bool,
+    pub has_pw: bool,
+    pub name: LineEdit,
+    pub host: LineEdit,
+    pub port: LineEdit,
+    pub user: LineEdit,
+    pub password: LineEdit,
+    pub database: LineEdit,
+    pub file: LineEdit,
+    pub group: LineEdit,
+    pub focus: usize,
+    pub message: Option<(String, bool)>,
+    pub busy: bool,
+}
+
+impl ConnForm {
+    fn blank() -> Self {
+        ConnForm {
+            id: None,
+            driver: 0,
+            tag: 0,
+            safe: 0,
+            ssl: false,
+            clear_pw: false,
+            has_pw: false,
+            name: LineEdit::new(""),
+            host: LineEdit::new(""),
+            port: LineEdit::new(""),
+            user: LineEdit::new(""),
+            password: LineEdit::new("").masked(),
+            database: LineEdit::new(""),
+            file: LineEdit::new(""),
+            group: LineEdit::new(""),
+            focus: 1,
+            message: None,
+            busy: false,
+        }
+    }
+
+    fn from_item(it: &ConnItem) -> Self {
+        let c = &it.conn;
+        let mut f = ConnForm::blank();
+        f.id = Some(c.id.clone());
+        f.driver = DRIVERS.iter().position(|d| *d == c.driver).unwrap_or(0);
+        f.tag = TAGS.iter().position(|t| *t == c.tag).unwrap_or(0);
+        f.safe = c.safe_mode.min(2);
+        f.ssl = c.ssl;
+        f.has_pw = it.has_password;
+        f.name = LineEdit::new(&c.name);
+        f.host = LineEdit::new(&c.host);
+        f.port = LineEdit::new(&c.port.map(|p| p.to_string()).unwrap_or_default());
+        f.user = LineEdit::new(&c.user);
+        f.database = LineEdit::new(&c.database);
+        f.file = LineEdit::new(&c.file);
+        f.group = LineEdit::new(&c.group);
+        f
+    }
+
+    pub fn fields(&self) -> Vec<Field> {
+        let mut v = vec![Field::Driver, Field::Name];
+        if self.driver == 0 {
+            v.push(Field::File);
+        } else {
+            v.extend([Field::Host, Field::Port, Field::User, Field::Password, Field::Database, Field::Ssl]);
+            if self.has_pw {
+                v.push(Field::ClearPassword);
+            }
+        }
+        v.extend([Field::Tag, Field::Group, Field::Safe]);
+        v
+    }
+
+    pub fn current(&self) -> Field {
+        let f = self.fields();
+        f[self.focus.min(f.len() - 1)]
+    }
+
+    pub fn edit(&mut self, f: Field) -> Option<&mut LineEdit> {
+        Some(match f {
+            Field::Name => &mut self.name,
+            Field::Host => &mut self.host,
+            Field::Port => &mut self.port,
+            Field::User => &mut self.user,
+            Field::Password => &mut self.password,
+            Field::Database => &mut self.database,
+            Field::File => &mut self.file,
+            Field::Group => &mut self.group,
+            _ => return None,
+        })
+    }
+
+    pub fn edit_ref(&self, f: Field) -> Option<&LineEdit> {
+        Some(match f {
+            Field::Name => &self.name,
+            Field::Host => &self.host,
+            Field::Port => &self.port,
+            Field::User => &self.user,
+            Field::Password => &self.password,
+            Field::Database => &self.database,
+            Field::File => &self.file,
+            Field::Group => &self.group,
+            _ => return None,
+        })
+    }
+
+    fn sync(&mut self) {
+        let cur = self.current();
+        for f in [Field::Name, Field::Host, Field::Port, Field::User, Field::Password, Field::Database, Field::File, Field::Group] {
+            if let Some(e) = self.edit(f) {
+                e.set_focus(f == cur);
+            }
+        }
+    }
+
+    /// Step a selector field (driver, tag, safe, toggles) by `d`.
+    fn cycle(&mut self, d: isize) {
+        match self.current() {
+            Field::Driver => {
+                self.driver = (self.driver as isize + d).rem_euclid(3) as usize;
+                self.focus = self.focus.min(self.fields().len() - 1);
+            }
+            Field::Tag => self.tag = (self.tag as isize + d).rem_euclid(TAGS.len() as isize) as usize,
+            Field::Safe => self.safe = (self.safe as isize + d).rem_euclid(3) as u8,
+            Field::Ssl => self.ssl = !self.ssl,
+            Field::ClearPassword => self.clear_pw = !self.clear_pw,
+            _ => {}
+        }
+    }
+
+    fn move_focus(&mut self, d: isize) {
+        let n = self.fields().len() as isize;
+        self.focus = (self.focus as isize + d).rem_euclid(n) as usize;
+    }
+
+    pub fn to_connection(&self) -> Result<Connection, String> {
+        let mut c = Connection {
+            id: self.id.clone().unwrap_or_default(),
+            name: self.name.text(),
+            driver: DRIVERS[self.driver].to_string(),
+            tag: TAGS[self.tag].to_string(),
+            group: self.group.text().trim().to_string(),
+            safe_mode: self.safe,
+            ..Default::default()
+        };
+        if self.driver == 0 {
+            c.file = self.file.text().trim().to_string();
+            if c.file.is_empty() {
+                return Err("Enter the path of the SQLite file".into());
+            }
+        } else {
+            c.host = self.host.text().trim().to_string();
+            c.user = self.user.text();
+            c.password = self.password.text();
+            c.database = self.database.text();
+            c.ssl = self.ssl;
+            let port = self.port.text();
+            c.port = match port.trim() {
+                "" => None,
+                p => Some(p.parse::<u16>().ok().filter(|p| *p > 0).ok_or("The port must be a number from 1 to 65535")?),
+            };
+        }
+        Ok(c)
+    }
+}
+
+pub struct FormGeo {
+    pub outer: Rect,
+    /// One rect per field row, covering the whole row.
+    pub rows: Vec<Rect>,
+    pub value_x: u16,
+    pub message: Rect,
+    pub buttons: Vec<Placed<FBtn>>,
+}
+
+pub fn form_geo(size: Rect, form: &ConnForm) -> FormGeo {
+    let n = form.fields().len() as u16;
+    let outer = centered(size, 64, n + 4);
+    let inner_x = outer.x + 1;
+    let inner_w = outer.width.saturating_sub(2);
+    let rows = (0..n).map(|i| Rect::new(inner_x, outer.y + 1 + i, inner_w, 1)).collect();
+    FormGeo {
+        outer,
+        rows,
+        value_x: inner_x + 16,
+        message: Rect::new(inner_x, outer.y + 1 + n, inner_w, 1),
+        buttons: buttons(inner_x + 1, outer.y + 2 + n, outer.x + outer.width, &[("Save", FBtn::Save), ("Test", FBtn::Test), ("Cancel", FBtn::Cancel)]),
+    }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+/// Break `lines` to rows of at most `w` columns, at a space when there is one. A wrapped
+/// row keeps the indentation of its line.
+pub fn wrap(lines: &[String], w: usize) -> Vec<String> {
+    let w = w.max(8);
+    let mut out = Vec::new();
+    for l in lines {
+        let l = one_line(l);
+        let indent: String = l.chars().take_while(|c| *c == ' ').collect();
+        let mut cur = String::new();
+        let mut used = 0;
+        for c in l.chars() {
+            let n = cw(c);
+            if used + n > w {
+                // Cut at the last space after the indent, else mid-word.
+                let cut = cur.rfind(' ').filter(|i| *i > indent.len());
+                let rest = match cut {
+                    Some(i) => {
+                        let rest = cur[i + 1..].to_string();
+                        cur.truncate(i);
+                        rest
+                    }
+                    None => String::new(),
+                };
+                out.push(std::mem::take(&mut cur));
+                cur = format!("{indent}{rest}");
+                used = width(&cur);
+            }
+            cur.push(c);
+            used += n;
+        }
+        out.push(cur);
+    }
+    out
+}
+
+pub struct DlgGeo {
+    pub outer: Rect,
+    pub text: Vec<String>,
+    pub buttons: Vec<Placed<DlgBtn>>,
+}
+
+pub fn dialog_geo(size: Rect, d: &Dialog) -> DlgGeo {
+    match d {
+        Dialog::Safe { .. } => {
+            let outer = centered(size, 44.min(size.width), 9.min(size.height));
+            let b = buttons(outer.x + 2, outer.y + outer.height.saturating_sub(2), outer.x + outer.width, &[("Close", DlgBtn::Ok)]);
+            DlgGeo { outer, text: Vec::new(), buttons: b }
+        }
+        Dialog::Review { conn, statements, yes, scroll, .. } => {
+            let v = review_view(size, conn, statements, yes, *scroll);
+            DlgGeo { outer: v.outer, text: Vec::new(), buttons: v.buttons }
+        }
+        Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => {
+            let w = size.width.saturating_sub(4).clamp(20, 76);
+            let text = wrap(lines, w.saturating_sub(4) as usize);
+            let max_text = size.height.saturating_sub(6).max(1) as usize;
+            let shown = text.len().min(max_text);
+            let outer = centered(size, w, shown as u16 + 4);
+            let btn_y = outer.y + outer.height.saturating_sub(2);
+            let b = match d {
+                Dialog::Confirm { yes, .. } => buttons(outer.x + 2, btn_y, outer.x + outer.width, &[(yes.as_str(), DlgBtn::Yes), ("Cancel", DlgBtn::No)]),
+                _ => buttons(outer.x + 2, btn_y, outer.x + outer.width, &[("OK", DlgBtn::Ok)]),
+            };
+            DlgGeo { outer, text: text.into_iter().take(max_text).collect(), buttons: b }
+        }
+    }
+}
+
+pub struct ReviewView {
+    pub outer: Rect,
+    pub head: Vec<String>,
+    pub rows: Vec<String>,
+    /// Statements that start below the visible rows.
+    pub more: Option<usize>,
+    pub body_y: u16,
+    pub hint_y: u16,
+    pub buttons: Vec<Placed<DlgBtn>>,
+    pub max_scroll: usize,
+    pub scroll: usize,
+}
+
+/// The review dialog laid out: numbered statements (continuation lines indented), scrolled by
+/// `scroll` lines, with a "… and N more" row whenever some are out of sight.
+pub fn review_view(size: Rect, conn: &str, statements: &[String], yes: &str, scroll: usize) -> ReviewView {
+    let w = size.width.saturating_sub(4).clamp(20, 80);
+    let inner = w.saturating_sub(4) as usize;
+    let mut lines: Vec<String> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (i, st) in statements.iter().enumerate() {
+        let num = format!("{}. ", i + 1);
+        let pad = " ".repeat(num.len());
+        starts.push(lines.len());
+        for (j, l) in wrap(std::slice::from_ref(st), inner.saturating_sub(num.len())).into_iter().enumerate() {
+            lines.push(format!("{}{l}", if j == 0 { &num } else { &pad }));
+        }
+    }
+    let n = statements.len();
+    let head_text = format!("Safe Mode asks before changes. {n} statement{} will run on {conn}:", if n == 1 { "" } else { "s" });
+    let head: Vec<String> = wrap(&[head_text], inner).into_iter().take(3).collect();
+    // border, head, body, hint, buttons, border
+    let fixed = 4 + head.len();
+    let body_h = (lines.len().max(1)).min(size.height.saturating_sub(fixed as u16).max(1) as usize);
+    let outer = centered(size, w, (body_h + fixed) as u16);
+    let body_h = (outer.height as usize).saturating_sub(fixed).max(1);
+    let max_scroll = lines.len().saturating_sub(body_h);
+    let scroll = scroll.min(max_scroll);
+    let (rows, more) = if lines.len() - scroll <= body_h {
+        (lines[scroll..].to_vec(), None)
+    } else {
+        let shown = body_h.saturating_sub(1);
+        let hidden = starts.iter().filter(|s| **s >= scroll + shown).count();
+        (lines[scroll..scroll + shown].to_vec(), Some(hidden))
+    };
+    let btn_y = outer.y + outer.height.saturating_sub(2);
+    let body_y = outer.y + 1 + head.len() as u16;
+    ReviewView {
+        outer,
+        head,
+        rows,
+        more,
+        body_y,
+        hint_y: btn_y.saturating_sub(1),
+        buttons: buttons(outer.x + 2, btn_y, outer.x + outer.width, &[(yes, DlgBtn::Yes), ("Cancel", DlgBtn::No)]),
+        max_scroll,
+        scroll,
+    }
+}
+
+/// Row of a Safe Mode option inside the dialog.
+pub fn safe_option_rect(outer: Rect, level: u8) -> Rect {
+    Rect::new(outer.x + 1, outer.y + 2 + level as u16, outer.width.saturating_sub(2), 1)
+}
+
+// ---------------------------------------------------------------- app
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screen {
+    Connections,
+    Workspace,
+}
+
+pub struct App {
+    pub size: Rect,
+    pub screen: Screen,
+    pub list: ConnScreen,
+    pub form: Option<ConnForm>,
+    pub ws: Option<Workspace>,
+    pub dialog: Option<Dialog>,
+    pub help: bool,
+    pub help_scroll: usize,
+    pub status: Option<(String, bool)>,
+    pub busy: Option<String>,
+    last_click: Option<(Instant, u16, u16)>,
+}
+
+fn ctrl(k: &KeyEvent) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+impl App {
+    pub fn new(size: Rect) -> Self {
+        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, last_click: None }
+    }
+
+    pub fn set_size(&mut self, size: Rect) {
+        self.size = size;
+        let h = conn_geo(size).list.height as usize;
+        self.list.ensure_visible(h);
+    }
+
+    /// First thing the runner does.
+    pub fn start(&self) -> Vec<Action> {
+        vec![Action::LoadConnections]
+    }
+
+    pub fn handle(&mut self, ev: Event) -> Vec<Action> {
+        self.handle_at(ev, Instant::now())
+    }
+
+    pub fn handle_at(&mut self, ev: Event, now: Instant) -> Vec<Action> {
+        let mut fx = Fx::default();
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if self.dialog.is_none() && !self.help && self.form.is_none() && self.ws.as_ref().is_some_and(|w| w.swallows(&k)) {
+                    // Keep the Busy message on screen; the key was meant for the cell that did not open.
+                    return Vec::new();
+                }
+                self.status = None;
+                self.on_key(k, &mut fx);
+            }
+            Event::Mouse(m) => self.on_mouse(m, now, &mut fx),
+            Event::Paste(text) => self.on_paste(&text),
+            Event::Resize(w, h) => self.set_size(Rect::new(0, 0, w, h)),
+            _ => {}
+        }
+        self.finish(fx, false)
+    }
+
+    /// Pasted text goes to the text field that has the focus and nowhere else, as text: it is
+    /// never read as keys, so a paste cannot trigger commands.
+    fn on_paste(&mut self, text: &str) {
+        if self.dialog.is_some() || self.help {
+            return;
+        }
+        if let Some(f) = self.form.as_mut() {
+            let cur = f.current();
+            if let Some(e) = f.edit(cur) {
+                e.paste(text);
+            }
+            return;
+        }
+        match self.screen {
+            Screen::Connections if self.list.searching => {
+                self.list.search.paste(text);
+                self.list.sel = 0;
+                self.list.scroll = 0;
+            }
+            Screen::Workspace => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.on_paste(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Quit now, or after asking when some tab has edits that would be lost.
+    fn quit(&mut self, fx: &mut Fx) {
+        let pending: usize = self.ws.as_ref().map_or(0, |w| w.tabs.iter().map(|t| t.pending()).sum());
+        if pending == 0 {
+            fx.actions.push(Action::Quit);
+        } else {
+            fx.dialog = Some(Dialog::Confirm {
+                title: "Quit".into(),
+                lines: vec![format!("Quit and drop {pending} pending change(s)?")],
+                yes: "Quit".into(),
+                then: Then::Quit,
+            });
+        }
+    }
+
+    /// Fold the effects of one input (`asynchronous` false) or of one answer from a task (true).
+    /// An answer never replaces a dialog the user is looking at: its question is dropped, and
+    /// the edits and the text stay where they were so the action can simply be repeated.
+    fn finish(&mut self, fx: Fx, asynchronous: bool) -> Vec<Action> {
+        if let Some(s) = fx.status {
+            self.status = Some(s);
+        }
+        match fx.dialog {
+            Some(d) if asynchronous && self.dialog.is_some() => {
+                let text = match d {
+                    Dialog::Review { .. } => "Changes not sent — answer the open question, then press Ctrl+S (or run) again".to_string(),
+                    Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => lines.join(" "),
+                    Dialog::Safe { .. } => String::new(),
+                };
+                self.status = Some((text, true));
+            }
+            Some(d) => self.dialog = Some(d),
+            None => {}
+        }
+        if fx.help {
+            self.help = true;
+            self.help_scroll = 0;
+        }
+        let mut actions = fx.actions;
+        if fx.disconnect {
+            self.disconnect(&mut actions);
+        }
+        self.list.search.set_focus(self.list.searching);
+        if let Some(f) = self.form.as_mut() {
+            f.sync();
+        }
+        actions
+    }
+
+    fn disconnect(&mut self, actions: &mut Vec<Action>) {
+        let Some(ws) = &self.ws else { return };
+        if ws.has_pending() {
+            self.dialog = Some(Dialog::Confirm {
+                title: "Disconnect".into(),
+                lines: vec!["There are pending changes. Disconnect and discard them?".into()],
+                yes: "Disconnect".into(),
+                then: Then::Disconnect,
+            });
+            return;
+        }
+        self.force_disconnect(actions);
+    }
+
+    fn force_disconnect(&mut self, actions: &mut Vec<Action>) {
+        if let Some(ws) = self.ws.take() {
+            actions.push(Action::Disconnect(ws.id().to_string()));
+        }
+        self.screen = Screen::Connections;
+    }
+
+    // ------------------------------------------------------------ keys
+
+    fn on_key(&mut self, k: KeyEvent, fx: &mut Fx) {
+        if ctrl(&k) && k.code == KeyCode::Char('c') {
+            // A second Ctrl+C at the "drop pending changes?" question means yes.
+            if matches!(&self.dialog, Some(Dialog::Confirm { then: Then::Quit, .. })) {
+                return fx.actions.push(Action::Quit);
+            }
+            return self.quit(fx);
+        }
+        if self.dialog.is_some() {
+            return self.dialog_key(k, fx);
+        }
+        if self.help {
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.help_scroll += 1,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(8),
+                KeyCode::PageDown => self.help_scroll += 8,
+                _ => self.help = false,
+            }
+            return;
+        }
+        if self.form.is_some() {
+            return self.form_key(k, fx);
+        }
+        match self.screen {
+            Screen::Connections => self.conn_key(k, fx),
+            Screen::Workspace => {
+                let size = self.size;
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.on_key(k, size, fx);
+                }
+            }
+        }
+    }
+
+    fn dialog_key(&mut self, k: KeyEvent, fx: &mut Fx) {
+        let Some(d) = self.dialog.clone() else { return };
+        match d {
+            Dialog::Message { .. } => {
+                if matches!(k.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('q')) {
+                    self.dialog = None;
+                }
+            }
+            Dialog::Confirm { then, .. } => match k.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    self.dialog = None;
+                    self.confirm(then, fx);
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => self.dialog = None,
+                _ => {}
+            },
+            Dialog::Review { then, scroll, conn, statements, yes } => {
+                let v = review_view(self.size, &conn, &statements, &yes, scroll);
+                let page = (v.rows.len().max(2) - 1) as isize;
+                let to = |d: isize| (v.scroll as isize + d).clamp(0, v.max_scroll as isize) as usize;
+                let new_scroll = match k.code {
+                    // Only `y` confirms: this dialog opens on its own, and an Enter meant for
+                    // something else must not run the statements.
+                    KeyCode::Char('y') => {
+                        self.dialog = None;
+                        return self.confirm(then, fx);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                        self.dialog = None;
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => to(-1),
+                    KeyCode::Down | KeyCode::Char('j') => to(1),
+                    KeyCode::PageUp => to(-page),
+                    KeyCode::PageDown => to(page),
+                    KeyCode::Home => 0,
+                    KeyCode::End => v.max_scroll,
+                    _ => return,
+                };
+                if let Some(Dialog::Review { scroll, .. }) = self.dialog.as_mut() {
+                    *scroll = new_scroll;
+                }
+            }
+            Dialog::Safe { sel } => match k.code {
+                KeyCode::Up | KeyCode::Char('k') => self.dialog = Some(Dialog::Safe { sel: sel.saturating_sub(1) }),
+                KeyCode::Down | KeyCode::Char('j') => self.dialog = Some(Dialog::Safe { sel: (sel + 1).min(2) }),
+                KeyCode::Char(c @ '0'..='2') => self.set_safe(c as u8 - b'0', fx),
+                KeyCode::Enter => self.set_safe(sel, fx),
+                KeyCode::Esc | KeyCode::Char('q') => self.dialog = None,
+                _ => {}
+            },
+        }
+    }
+
+    fn set_safe(&mut self, level: u8, fx: &mut Fx) {
+        self.dialog = None;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.safe_epoch += 1;
+            fx.actions.push(Action::SetSafeMode { gen: ws.gen, id: ws.id().to_string(), level });
+        }
+    }
+
+    fn confirm(&mut self, then: Then, fx: &mut Fx) {
+        match then {
+            Then::Commit { tab, changes } => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.commit_confirmed(tab, changes, fx);
+                }
+            }
+            Then::Quit => fx.actions.push(Action::Quit),
+            Then::RunSql(tab, sql) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.run_confirmed(tab, sql, fx);
+                }
+            }
+            Then::Discard(tab) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.discard(tab);
+                }
+            }
+            Then::CloseTab(tab) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.close_tab_id(tab);
+                }
+            }
+            Then::DeleteConn(id) => fx.actions.push(Action::DeleteConnection(id)),
+            Then::Disconnect => {
+                let mut a = Vec::new();
+                self.force_disconnect(&mut a);
+                fx.actions.extend(a);
+            }
+        }
+    }
+
+    fn conn_key(&mut self, k: KeyEvent, fx: &mut Fx) {
+        self.conn_key_inner(k, fx);
+        let h = conn_geo(self.size).list.height as usize;
+        self.list.ensure_visible(h);
+    }
+
+    fn conn_key_inner(&mut self, k: KeyEvent, fx: &mut Fx) {
+        let list_h = conn_geo(self.size).list.height as usize;
+        if self.list.searching {
+            match k.code {
+                KeyCode::Esc => {
+                    self.list.searching = false;
+                    self.list.search = {
+                        let mut s = LineEdit::new("");
+                        s.ta.set_placeholder_text("press / to search by name, host, tag or group");
+                        s
+                    };
+                }
+                KeyCode::Enter | KeyCode::Down | KeyCode::Tab => self.list.searching = false,
+                _ => {
+                    self.list.search.key(k);
+                    self.list.sel = 0;
+                    self.list.scroll = 0;
+                }
+            }
+            return;
+        }
+        let n = self.list.order().len();
+        let step = |sel: usize, d: isize| (sel as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => self.list.sel = step(self.list.sel, -1),
+            KeyCode::Down | KeyCode::Char('j') => self.list.sel = step(self.list.sel, 1),
+            KeyCode::PageUp => self.list.sel = step(self.list.sel, -(list_h as isize)),
+            KeyCode::PageDown => self.list.sel = step(self.list.sel, list_h as isize),
+            KeyCode::Home => self.list.sel = 0,
+            KeyCode::End => self.list.sel = n.saturating_sub(1),
+            KeyCode::Char('/') => self.list.searching = true,
+            KeyCode::Enter => self.connect_selected(fx),
+            KeyCode::Char('n') => self.form = Some(ConnForm::blank()),
+            KeyCode::Char('e') => self.edit_selected(fx),
+            KeyCode::Char('d') | KeyCode::Delete => self.delete_selected(fx),
+            KeyCode::Char('r') => fx.actions.push(Action::LoadConnections),
+            KeyCode::Char('?') | KeyCode::F(1) => fx.help = true,
+            KeyCode::Char('q') => self.quit(fx),
+            _ => {}
+        }
+    }
+
+    fn connect_selected(&mut self, fx: &mut Fx) {
+        if self.busy.is_some() {
+            return;
+        }
+        match self.list.selected() {
+            Some(c) => {
+                self.busy = Some(format!("Connecting to {}…", c.conn.name));
+                fx.actions.push(Action::Connect(c.conn.id.clone()));
+            }
+            None => fx.note("No connection selected. Press n to add one."),
+        }
+    }
+
+    fn edit_selected(&mut self, fx: &mut Fx) {
+        match self.list.selected() {
+            Some(c) => self.form = Some(ConnForm::from_item(c)),
+            None => fx.note("No connection selected"),
+        }
+    }
+
+    fn delete_selected(&mut self, fx: &mut Fx) {
+        if let Some(c) = self.list.selected() {
+            fx.dialog = Some(Dialog::Confirm {
+                title: "Delete connection".into(),
+                lines: vec![format!("Delete \"{}\"? Only the saved connection is removed, not the database.", c.conn.name)],
+                yes: "Delete".into(),
+                then: Then::DeleteConn(c.conn.id.clone()),
+            });
+        }
+    }
+
+    fn form_key(&mut self, k: KeyEvent, fx: &mut Fx) {
+        let Some(f) = self.form.as_mut() else { return };
+        f.message = None;
+        let cur = f.current();
+        match k.code {
+            KeyCode::Esc => self.form = None,
+            KeyCode::Char('s') if ctrl(&k) => self.save_form(fx),
+            KeyCode::Char('t') if ctrl(&k) => self.test_form(fx),
+            KeyCode::Down | KeyCode::Tab => f.move_focus(1),
+            KeyCode::Up | KeyCode::BackTab => f.move_focus(-1),
+            KeyCode::Enter => self.save_form(fx),
+            KeyCode::Left if f.edit_ref(cur).is_none() => f.cycle(-1),
+            KeyCode::Right | KeyCode::Char(' ') if f.edit_ref(cur).is_none() => f.cycle(1),
+            _ => {
+                if let Some(e) = f.edit(cur) {
+                    e.key(k);
+                }
+            }
+        }
+    }
+
+    fn save_form(&mut self, fx: &mut Fx) {
+        let Some(f) = self.form.as_mut() else { return };
+        match f.to_connection() {
+            Ok(conn) => {
+                f.busy = true;
+                fx.actions.push(Action::SaveConnection { id: f.id.clone(), conn, clear_password: f.clear_pw });
+            }
+            Err(e) => f.message = Some((e, true)),
+        }
+    }
+
+    fn test_form(&mut self, fx: &mut Fx) {
+        let Some(f) = self.form.as_mut() else { return };
+        match f.to_connection() {
+            Ok(conn) => {
+                f.message = Some(("Testing…".into(), false));
+                fx.actions.push(Action::TestConnection(conn));
+            }
+            Err(e) => f.message = Some((e, true)),
+        }
+    }
+
+    // ------------------------------------------------------------ mouse
+
+    fn on_mouse(&mut self, m: MouseEvent, now: Instant, fx: &mut Fx) {
+        let (x, y) = (m.column, m.row);
+        let is_down = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
+        let double = is_down && self.last_click.is_some_and(|(t, cx, cy)| now.duration_since(t) <= DOUBLE_CLICK && cx == x && cy == y);
+        if is_down {
+            self.last_click = if double { None } else { Some((now, x, y)) };
+        }
+        if self.dialog.is_some() {
+            if is_down {
+                self.dialog_click(x, y, fx);
+            } else if let (Some(Dialog::Review { conn, statements, yes, scroll, .. }), MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) = (&self.dialog, m.kind) {
+                let v = review_view(self.size, conn, statements, yes, *scroll);
+                let d: isize = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
+                let to = (v.scroll as isize + d).clamp(0, v.max_scroll as isize) as usize;
+                if let Some(Dialog::Review { scroll, .. }) = self.dialog.as_mut() {
+                    *scroll = to;
+                }
+            }
+            return;
+        }
+        if self.help {
+            match m.kind {
+                MouseEventKind::Down(_) => self.help = false,
+                MouseEventKind::ScrollUp => self.help_scroll = self.help_scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => self.help_scroll += 3,
+                _ => {}
+            }
+            return;
+        }
+        if self.form.is_some() {
+            if is_down {
+                self.form_click(x, y, fx);
+            }
+            return;
+        }
+        match self.screen {
+            Screen::Connections => self.conn_mouse(m, double, fx),
+            Screen::Workspace => {
+                let size = self.size;
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.on_mouse(m, size, double, fx);
+                }
+            }
+        }
+    }
+
+    fn dialog_click(&mut self, x: u16, y: u16, fx: &mut Fx) {
+        let Some(d) = self.dialog.clone() else { return };
+        let g = dialog_geo(self.size, &d);
+        if let Dialog::Safe { .. } = d {
+            for level in 0..3u8 {
+                if contains(safe_option_rect(g.outer, level), x, y) {
+                    return self.set_safe(level, fx);
+                }
+            }
+        }
+        match hit(&g.buttons, x, y) {
+            Some(DlgBtn::Yes) => {
+                if let Dialog::Confirm { then, .. } | Dialog::Review { then, .. } = d {
+                    self.dialog = None;
+                    self.confirm(then, fx);
+                }
+            }
+            Some(DlgBtn::No) | Some(DlgBtn::Ok) => self.dialog = None,
+            _ => {}
+        }
+    }
+
+    fn form_click(&mut self, x: u16, y: u16, fx: &mut Fx) {
+        let Some(f) = self.form.as_ref() else { return };
+        let g = form_geo(self.size, f);
+        match hit(&g.buttons, x, y) {
+            Some(FBtn::Save) => return self.save_form(fx),
+            Some(FBtn::Test) => return self.test_form(fx),
+            Some(FBtn::Cancel) => {
+                self.form = None;
+                return;
+            }
+            None => {}
+        }
+        if let Some(i) = g.rows.iter().position(|r| contains(*r, x, y)) {
+            if let Some(f) = self.form.as_mut() {
+                f.focus = i;
+                if f.edit_ref(f.current()).is_none() {
+                    f.cycle(1);
+                }
+            }
+        }
+    }
+
+    fn conn_mouse(&mut self, m: MouseEvent, double: bool, fx: &mut Fx) {
+        let g = conn_geo(self.size);
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if contains(g.bar, x, y) {
+                    match hit(&conn_buttons(g.bar), x, y) {
+                        Some(CBtn::Connect) => self.connect_selected(fx),
+                        Some(CBtn::New) => self.form = Some(ConnForm::blank()),
+                        Some(CBtn::Edit) => self.edit_selected(fx),
+                        Some(CBtn::Delete) => self.delete_selected(fx),
+                        Some(CBtn::Quit) => self.quit(fx),
+                        None => {}
+                    }
+                } else if contains(g.search, x, y) {
+                    self.list.searching = true;
+                } else if contains(g.list, x, y) {
+                    self.list.searching = false;
+                    let row = self.list.scroll + (y - g.list.y) as usize;
+                    if let Some(ListRow::Conn(p)) = self.list.rows().get(row) {
+                        self.list.sel = *p;
+                        if double {
+                            self.connect_selected(fx);
+                        }
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if contains(g.list, x, y) => {
+                let d: isize = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
+                let max = self.list.rows().len().saturating_sub(g.list.height as usize);
+                self.list.scroll = (self.list.scroll as isize + d).clamp(0, max as isize) as usize;
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ results
+
+    /// The open workspace, if it is the one generation `gen` belongs to: answers to a
+    /// workspace that was closed (or replaced) are dropped.
+    fn live(&mut self, gen: u64) -> Option<&mut Workspace> {
+        self.ws.as_mut().filter(|w| w.gen == gen)
+    }
+
+    pub fn on_msg(&mut self, msg: Msg) -> Vec<Action> {
+        let mut fx = Fx::default();
+        match msg {
+            Msg::Connections(Ok(l)) => {
+                let keep = self.list.selected().map(|c| c.conn.id.clone());
+                self.list.items = l.connections;
+                self.list.groups = l.groups;
+                self.list.loaded = true;
+                if let Some(pos) = keep.and_then(|id| self.list.order().iter().position(|i| self.list.items[*i].conn.id == id)) {
+                    self.list.sel = pos;
+                }
+            }
+            Msg::Connections(Err(e)) => {
+                self.list.loaded = true;
+                fx.dialog = Some(Dialog::Message { title: "Could not read saved connections".into(), lines: vec![e.message] });
+            }
+            Msg::Opened(res) => {
+                self.busy = None;
+                match res {
+                    Ok(o) => {
+                        self.ws = Some(Workspace::new(o));
+                        self.screen = Screen::Workspace;
+                    }
+                    Err(e) => fx.dialog = Some(Dialog::Message { title: "Could not connect".into(), lines: vec![e.message] }),
+                }
+            }
+            Msg::Saved(res) => match res {
+                Ok(()) => {
+                    self.form = None;
+                    fx.note("Saved");
+                    fx.actions.push(Action::LoadConnections);
+                }
+                Err(e) => {
+                    if let Some(f) = self.form.as_mut() {
+                        f.busy = false;
+                        f.message = Some((e.message, true));
+                    }
+                }
+            },
+            Msg::Tested(res) => {
+                if let Some(f) = self.form.as_mut() {
+                    f.message = Some(match res {
+                        Ok(t) => (format!("Connected in {} ms", t.ms), false),
+                        Err(e) => (e.message, true),
+                    });
+                }
+            }
+            Msg::Deleted(res) => match res {
+                Ok(()) => {
+                    fx.note("Deleted");
+                    fx.actions.push(Action::LoadConnections);
+                }
+                Err(e) => fx.warn(e.message),
+            },
+            Msg::Closed => fx.actions.push(Action::LoadConnections),
+            Msg::Failed(m) => fx.dialog = Some(Dialog::Message { title: "Error".into(), lines: vec![m] }),
+            Msg::Safe { gen, res } => match res {
+                Ok(s) => {
+                    if let Some(ws) = self.ws.as_mut().filter(|w| w.gen == gen) {
+                        ws.conn.conn.safe_mode = s.safe_mode;
+                        fx.note(format!("Safe Mode: {}", ws.safe_label().trim_start_matches("Safe: ")));
+                    }
+                }
+                Err(e) => fx.warn(e.message),
+            },
+            Msg::ConnInfo { gen, epoch, res } => {
+                // A failure or a vanished connection changes nothing: the next call says so.
+                // A read that started before the last Safe Mode change would undo it.
+                if let (Some(ws), Ok(Some(item))) = (self.ws.as_mut().filter(|w| w.gen == gen && w.safe_epoch <= epoch), res) {
+                    ws.conn = item;
+                }
+            }
+            Msg::Page { gen, tab, seq, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_page(tab, seq, res);
+                }
+            }
+            Msg::Committed { gen, tab, seq, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_committed(tab, seq, res, &mut fx);
+                }
+            }
+            Msg::Query { gen, tab, seq, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_query(tab, seq, res, &mut fx);
+                }
+            }
+        }
+        self.finish(fx, true)
+    }
+}

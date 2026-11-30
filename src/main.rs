@@ -1,6 +1,7 @@
 //! Kura (蔵) — a local web database client.
 //!
 //! Runs a small web server on 127.0.0.1 and opens the browser at it.
+//! `kura tui` opens a terminal UI on the same saved connections instead (see `tui`).
 //! `--screenshot <file.png>` renders the page in headless Chrome, saves it and exits.
 //! The rules (Safe Mode, pools, history) live in `core`; this file is only HTTP.
 
@@ -9,6 +10,7 @@ mod db;
 mod ops;
 mod screenshot;
 mod store;
+mod tui;
 
 use crate::core::{Core, CoreError, SyncRequest, TableQuery};
 use axum::extract::{Path, Query, Request, State};
@@ -300,6 +302,7 @@ struct Args {
     shot_route: String,
     shot_size: (u32, u32),
     demo: bool,
+    tui: bool,
 }
 
 fn parse_args() -> Args {
@@ -319,8 +322,12 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
         shot_route: String::new(),
         shot_size: (760, 500),
         demo: false,
+        tui: false,
     };
-    let mut it = args;
+    let mut it = args.peekable();
+    if it.next_if(|a| a == "tui").is_some() {
+        a.tui = true;
+    }
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--port" => {
@@ -341,6 +348,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 println!(
                     "{APP_NAME} {VERSION} — local web database client\n\n\
                      Usage: kura [--port N] [--data-dir DIR] [--no-open] [--demo]\n\
+                     \x20      kura tui [--data-dir DIR] [--demo]\n\
                      \x20      kura --screenshot out.png [--shot-route '#/...'] [--shot-size 760x500]"
                 );
                 std::process::exit(0);
@@ -365,6 +373,9 @@ async fn main() -> anyhow::Result<()> {
     let st = store::Store::new(data_dir.clone())?;
     if args.demo {
         core::seed_demo(&st).await?;
+    }
+    if args.tui {
+        return tui::run(Core::new(st)).await;
     }
     // Local only: never listen on other interfaces.
     let port = if shooting { 0 } else { args.port.unwrap_or(DEFAULT_PORT) };
@@ -471,6 +482,16 @@ mod tests {
             assert_eq!(parse(bad).err().as_deref(), Some("--port needs a number from 1 to 65535"), "{bad:?}");
         }
         assert_eq!(parse(&["--data-dir"]).err().as_deref(), Some("--data-dir needs a folder"));
+    }
+
+    #[test]
+    fn tui_subcommand_takes_the_data_dir() {
+        let a = parse(&["tui", "--data-dir", "/x", "--demo"]).unwrap();
+        assert!(a.tui && a.demo);
+        assert_eq!(a.data_dir, Some(PathBuf::from("/x")));
+        assert!(!parse(&["--data-dir", "/x"]).unwrap().tui);
+        // `tui` only counts as the first word.
+        assert!(!parse(&["--demo", "tui"]).unwrap().tui);
     }
 
     #[test]

@@ -65,6 +65,20 @@ pub struct Store {
     lock: Mutex<()>,
 }
 
+/// Both locks of a write: the in-process mutex and an advisory lock on `<dir>/.lock`, so a
+/// second Kura process (web and terminal UI on one folder) cannot interleave its own
+/// load-change-save. The file lock is released when this is dropped.
+struct WriteGuard<'a> {
+    file: std::fs::File,
+    _mutex: MutexGuard<'a, ()>,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,6 +156,21 @@ impl Store {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Take the in-process lock, then the cross-process one. Reads do not call this.
+    fn write_guard(&self) -> anyhow::Result<WriteGuard<'_>> {
+        let mutex = self.guard();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(self.path(".lock"))?;
+        file.lock()?;
+        Ok(WriteGuard { file, _mutex: mutex })
+    }
+
     fn write_bytes(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         let tmp = self.path(&format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
         let written = write_private(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, self.path(name)));
@@ -171,7 +200,7 @@ impl Store {
     where
         F: FnOnce(&mut Saved) -> anyhow::Result<T>,
     {
-        let _guard = self.guard();
+        let _guard = self.write_guard()?;
         let mut saved = self.load()?;
         let out = f(&mut saved)?;
         self.save(&saved)?;
@@ -225,7 +254,7 @@ impl Store {
     }
 
     fn push_history_inner(&self, entry: HistoryEntry) -> anyhow::Result<()> {
-        let _guard = self.guard();
+        let _guard = self.write_guard()?;
         let mut all = self.history_locked()?;
         all.push(entry);
         if all.len() > HISTORY_LIMIT {
@@ -236,7 +265,7 @@ impl Store {
     }
 
     pub fn clear_history(&self) -> anyhow::Result<()> {
-        let _guard = self.guard();
+        let _guard = self.write_guard()?;
         self.write_json("history.json", &Vec::<HistoryEntry>::new())
     }
 }
@@ -355,6 +384,32 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(store.load().unwrap().connections.len(), 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_stores_on_one_folder_do_not_lose_updates() {
+        let dir = temp_dir("twostores");
+        let a = std::sync::Arc::new(Store::new(dir.clone()).unwrap());
+        let b = std::sync::Arc::new(Store::new(dir.clone()).unwrap());
+        let handles: Vec<_> = (0..40)
+            .map(|i| {
+                let store = if i % 2 == 0 { a.clone() } else { b.clone() };
+                std::thread::spawn(move || {
+                    store
+                        .update(|s| {
+                            s.connections.push(Connection { id: i.to_string(), driver: "sqlite".into(), ..Default::default() });
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(a.load().unwrap().connections.len(), 40);
+        assert_eq!(b.load().unwrap().connections.len(), 40);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,1512 @@
+//! The workspace screen: tables pane, tabs, the data tab and the SQL tab. Everything here
+//! reacts to input by changing its own state and filling an `Fx` (actions for the runner,
+//! a status line, a dialog to open); nothing here touches the database.
+
+use super::app::{Action, Dialog, Fx, Then};
+use super::model::*;
+use super::widgets::*;
+use crate::core::CoreError;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui_textarea::{CursorMove, Input, Key, TextArea};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Workspace generations and tab ids come from one counter that never repeats, so an answer
+/// to a request of a closed workspace or tab can never be taken for a live one.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+const SWALLOW: std::time::Duration = std::time::Duration::from_millis(600);
+
+pub const BUSY: &str = "Busy — wait for the last action to finish";
+
+// ---------------------------------------------------------------- geometry
+
+pub struct WsGeo {
+    pub top: Rect,
+    pub left: Rect,
+    pub divider: Rect,
+    pub tabbar: Rect,
+    pub content: Rect,
+    pub status: Rect,
+}
+
+fn default_left(w: u16) -> u16 {
+    (w / 4).clamp(10, 30)
+}
+
+pub fn geo(size: Rect, left_user: Option<u16>) -> WsGeo {
+    let (w, h) = (size.width, size.height);
+    let lw = match left_user {
+        Some(l) => l.clamp(8, w.saturating_sub(24).max(8)),
+        None => default_left(w),
+    }
+    .min(w.saturating_sub(1));
+    let body_h = h.saturating_sub(2);
+    let rx = lw + 1;
+    let rw = w.saturating_sub(rx);
+    WsGeo {
+        top: Rect::new(0, 0, w, 1.min(h)),
+        left: Rect::new(0, 1, lw, body_h),
+        divider: Rect::new(lw, 1, 1, body_h),
+        tabbar: Rect::new(rx, 1, rw, 1.min(body_h)),
+        content: Rect::new(rx, 2, rw, body_h.saturating_sub(1)),
+        status: Rect::new(0, h.saturating_sub(1), w, 1.min(h)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TopBtn {
+    Safe,
+    Disconnect,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DBtn {
+    Prev,
+    Next,
+    Reload,
+    Filter,
+    Add,
+    Del,
+    Commit,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SBtn {
+    Run,
+    RunAll,
+    PrevResult,
+    NextResult,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DataGeo {
+    pub tb1: Rect,
+    pub tb2: Rect,
+    pub grid: Rect,
+    pub footer: Rect,
+}
+
+pub fn data_geo(c: Rect) -> DataGeo {
+    let h = c.height;
+    DataGeo {
+        tb1: Rect::new(c.x, c.y, c.width, 1.min(h)),
+        tb2: Rect::new(c.x, c.y + 1.min(h), c.width, 1.min(h.saturating_sub(1))),
+        grid: Rect::new(c.x, c.y + 2.min(h), c.width, h.saturating_sub(3)),
+        footer: Rect::new(c.x, c.y + h.saturating_sub(1), c.width, 1.min(h)),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SqlGeo {
+    pub toolbar: Rect,
+    pub editor: Rect,
+    pub res_head: Rect,
+    pub res_grid: Rect,
+}
+
+pub fn sql_geo(c: Rect) -> SqlGeo {
+    let h = c.height;
+    let rest = h.saturating_sub(1);
+    let editor_h = (rest * 2 / 5).max(3).min(rest);
+    let after = rest - editor_h;
+    SqlGeo {
+        toolbar: Rect::new(c.x, c.y, c.width, 1.min(h)),
+        editor: Rect::new(c.x, c.y + 1.min(h), c.width, editor_h),
+        res_head: Rect::new(c.x, c.y + 1 + editor_h.min(rest), c.width, 1.min(after)),
+        res_grid: Rect::new(c.x, c.y + 2 + editor_h.min(rest), c.width, after.saturating_sub(1)),
+    }
+}
+
+pub fn top_buttons(top: Rect, safe_label: &str) -> Vec<Placed<TopBtn>> {
+    buttons_right(top.x, top.y, top.x + top.width, &[(safe_label, TopBtn::Safe), ("Disconnect", TopBtn::Disconnect), ("?", TopBtn::Help)])
+}
+
+pub fn data_buttons(g: &DataGeo, pending: usize) -> (Vec<Placed<DBtn>>, Vec<Placed<DBtn>>) {
+    let mut one = buttons(g.tb1.x, g.tb1.y, g.tb1.x + g.tb1.width, &[("‹", DBtn::Prev), ("›", DBtn::Next), ("Reload", DBtn::Reload)]);
+    one.extend(buttons_right(g.tb1.x + 16, g.tb1.y, g.tb1.x + g.tb1.width, &[("Filter", DBtn::Filter)]));
+    // Commit and Discard come first so a narrow terminal drops the row buttons, not these.
+    let narrow = g.tb2.width < 44;
+    let commit = match (narrow, pending) {
+        (true, 0) => "Commit".to_string(),
+        (true, n) => format!("Commit ({n})"),
+        (false, 0) => "Commit ^S".to_string(),
+        (false, n) => format!("Commit ^S ({n})"),
+    };
+    let (add, del) = if narrow { ("+", "-") } else { ("+ Row", "- Row") };
+    let two = buttons(g.tb2.x, g.tb2.y, g.tb2.x + g.tb2.width, &[(commit.as_str(), DBtn::Commit), ("Discard", DBtn::Discard), (add, DBtn::Add), (del, DBtn::Del)]);
+    (one, two)
+}
+
+pub fn sql_buttons(g: &SqlGeo, results: usize) -> (Vec<Placed<SBtn>>, Vec<Placed<SBtn>>) {
+    let run = buttons(g.toolbar.x, g.toolbar.y, g.toolbar.x + g.toolbar.width, &[("Run F5", SBtn::Run), ("Run all F6", SBtn::RunAll)]);
+    let nav = if results > 1 {
+        buttons(g.res_head.x, g.res_head.y, g.res_head.x + g.res_head.width, &[("‹", SBtn::PrevResult), ("›", SBtn::NextResult)])
+    } else {
+        Vec::new()
+    };
+    (run, nav)
+}
+
+/// Where the filter editor sits in the first toolbar row.
+pub fn filter_rect(g: &DataGeo) -> Rect {
+    let x = g.tb1.x + 16;
+    Rect::new(x, g.tb1.y, (g.tb1.x + g.tb1.width).saturating_sub(x), 1)
+}
+
+pub struct TabHit {
+    pub index: usize,
+    pub title: Rect,
+    pub close: Rect,
+}
+
+// ---------------------------------------------------------------- tabs
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Focus {
+    Tables,
+    Content,
+}
+
+pub enum Tab {
+    Data(Box<DataTab>),
+    Sql(Box<SqlTab>),
+}
+
+impl Tab {
+    pub fn id(&self) -> u64 {
+        match self {
+            Tab::Data(t) => t.id,
+            Tab::Sql(t) => t.id,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self {
+            Tab::Data(t) => t.entry.label(),
+            Tab::Sql(t) => format!("SQL {}", t.n),
+        }
+    }
+
+    pub fn pending(&self) -> usize {
+        match self {
+            Tab::Data(t) => t.pending(),
+            Tab::Sql(_) => 0,
+        }
+    }
+}
+
+pub struct CellEditor {
+    pub row: usize,
+    pub col: usize,
+    pub le: LineEdit,
+    pub null: bool,
+}
+
+pub struct DataTab {
+    pub id: u64,
+    pub gen: u64,
+    pub entry: TableEntry,
+    pub columns: Vec<Col>,
+    pub widths: Vec<u16>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+    pub sort: Option<(String, bool)>,
+    pub filters: Vec<FilterSpec>,
+    pub filter_text: String,
+    pub filter_edit: Option<LineEdit>,
+    pub sql: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub seq: u64,
+    /// A commit is in flight; edits and reloads wait for its answer.
+    pub committing: bool,
+    pub commit_seq: u64,
+    /// The changes of the commit in flight, as sent.
+    pub sent: Vec<ChangeSpec>,
+    /// After a Busy refusal of an edit, printable keys are swallowed until then: the user was
+    /// probably typing into the cell that did not open.
+    pub swallow_until: Option<std::time::Instant>,
+    pub cur: (usize, usize),
+    pub row_off: usize,
+    pub col_off: usize,
+    pub edits: BTreeMap<(usize, usize), Option<String>>,
+    pub added: Vec<BTreeMap<usize, Option<String>>>,
+    pub deleted: BTreeSet<usize>,
+    pub editor: Option<CellEditor>,
+}
+
+impl DataTab {
+    fn new(id: u64, gen: u64, entry: TableEntry) -> Self {
+        DataTab {
+            id,
+            gen,
+            entry,
+            columns: Vec::new(),
+            widths: Vec::new(),
+            rows: Vec::new(),
+            total: 0,
+            page: 0,
+            page_size: 0,
+            sort: None,
+            filters: Vec::new(),
+            filter_text: String::new(),
+            filter_edit: None,
+            sql: String::new(),
+            loading: true,
+            error: None,
+            seq: 0,
+            committing: false,
+            commit_seq: 0,
+            sent: Vec::new(),
+            swallow_until: None,
+            cur: (0, 0),
+            row_off: 0,
+            col_off: 0,
+            edits: BTreeMap::new(),
+            added: Vec::new(),
+            deleted: BTreeSet::new(),
+            editor: None,
+        }
+    }
+
+    pub fn pending(&self) -> usize {
+        self.edits.len() + self.added.len() + self.deleted.len()
+    }
+
+    pub fn vrows(&self) -> usize {
+        self.rows.len() + self.added.len()
+    }
+
+    pub fn pages(&self) -> u64 {
+        if self.page_size == 0 {
+            1
+        } else {
+            self.total.div_ceil(self.page_size).max(1)
+        }
+    }
+
+    /// The value a cell shows now: the pending edit if there is one.
+    pub fn cell(&self, r: usize, c: usize) -> Option<String> {
+        if r < self.rows.len() {
+            match self.edits.get(&(r, c)) {
+                Some(v) => v.clone(),
+                None => self.rows[r].get(c).cloned().flatten(),
+            }
+        } else {
+            self.added.get(r - self.rows.len()).and_then(|m| m.get(&c).cloned().flatten())
+        }
+    }
+
+    pub fn is_edited(&self, r: usize, c: usize) -> bool {
+        if r < self.rows.len() {
+            self.edits.contains_key(&(r, c))
+        } else {
+            self.added.get(r - self.rows.len()).is_some_and(|m| m.contains_key(&c))
+        }
+    }
+
+    fn request(&mut self, conn: &str, page: u64, fx: &mut Fx) {
+        self.seq += 1;
+        self.loading = true;
+        fx.actions.push(Action::LoadPage {
+            gen: self.gen,
+            conn: conn.to_string(),
+            tab: self.id,
+            seq: self.seq,
+            entry: self.entry.clone(),
+            page,
+            sort: self.sort.clone(),
+            filters: self.filters.clone(),
+        });
+    }
+
+    fn apply_page(&mut self, p: Page) {
+        self.loading = false;
+        self.error = None;
+        self.widths = column_widths(&p.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), &p.rows);
+        // Room for the key marker and the sort arrow the header may carry.
+        for (w, c) in self.widths.iter_mut().zip(&p.columns) {
+            *w = (*w).max((width(&c.name) + 2 + if c.primary_key { 2 } else { 0 }) as u16).min(28);
+        }
+        self.columns = p.columns;
+        self.rows = p.rows;
+        self.total = p.total;
+        self.page = p.page;
+        self.page_size = p.page_size;
+        self.sql = p.sql;
+        self.clear_pending();
+        self.cur.0 = self.cur.0.min(self.vrows().saturating_sub(1));
+        self.cur.1 = self.cur.1.min(self.columns.len().saturating_sub(1));
+        self.row_off = self.row_off.min(self.cur.0);
+        self.col_off = self.col_off.min(self.cur.1);
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.edits.clear();
+        self.added.clear();
+        self.deleted.clear();
+        self.editor = None;
+    }
+
+    /// True (with a status message) while a load or a commit is in flight.
+    pub fn busy(&self, fx: &mut Fx) -> bool {
+        if self.loading || self.committing {
+            fx.warn(BUSY);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn blocked(&self, fx: &mut Fx) -> bool {
+        if self.busy(fx) {
+            return true;
+        }
+        if self.pending() > 0 {
+            fx.warn("Commit or discard the pending changes first");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn goto_page(&mut self, conn: &str, page: u64, fx: &mut Fx) {
+        if self.blocked(fx) || page >= self.pages() {
+            return;
+        }
+        self.cur.0 = 0;
+        self.row_off = 0;
+        self.request(conn, page, fx);
+    }
+
+    fn reload(&mut self, conn: &str, fx: &mut Fx) {
+        if !self.blocked(fx) {
+            self.request(conn, self.page, fx);
+        }
+    }
+
+    fn toggle_sort(&mut self, col: usize, conn: &str, fx: &mut Fx) {
+        let Some(c) = self.columns.get(col) else { return };
+        if self.blocked(fx) {
+            return;
+        }
+        self.sort = match &self.sort {
+            Some((n, false)) if *n == c.name => Some((c.name.clone(), true)),
+            _ => Some((c.name.clone(), false)),
+        };
+        self.cur.0 = 0;
+        self.row_off = 0;
+        self.request(conn, 0, fx);
+    }
+
+    fn apply_filter(&mut self, text: &str, conn: &str, fx: &mut Fx) -> bool {
+        match parse_filters(text, &self.columns) {
+            Ok(f) => {
+                self.filters = f;
+                self.filter_text = text.trim().to_string();
+                self.cur.0 = 0;
+                self.row_off = 0;
+                self.request(conn, 0, fx);
+                true
+            }
+            Err(e) => {
+                fx.warn(e);
+                false
+            }
+        }
+    }
+
+    fn open_filter(&mut self, fx: &mut Fx) {
+        if !self.busy(fx) {
+            self.filter_edit = Some(LineEdit::new(&self.filter_text));
+        }
+    }
+
+    fn key_pairs(&self, r: usize) -> Vec<(String, Option<String>)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.primary_key)
+            .map(|(i, c)| (c.name.clone(), self.rows[r].get(i).cloned().flatten()))
+            .collect()
+    }
+
+    /// The pending changes as `Core::commit` takes them: updates, inserts, then deletes.
+    pub fn changes(&self) -> Vec<ChangeSpec> {
+        let mut out = Vec::new();
+        let mut by_row: BTreeMap<usize, Vec<(String, Option<String>)>> = BTreeMap::new();
+        for ((r, c), v) in &self.edits {
+            if !self.deleted.contains(r) {
+                by_row.entry(*r).or_default().push((self.columns[*c].name.clone(), v.clone()));
+            }
+        }
+        for (r, set) in by_row {
+            out.push(ChangeSpec::Update { key: self.key_pairs(r), set });
+        }
+        for m in &self.added {
+            out.push(ChangeSpec::Insert { values: m.iter().map(|(c, v)| (self.columns[*c].name.clone(), v.clone())).collect() });
+        }
+        for r in &self.deleted {
+            out.push(ChangeSpec::Delete { key: self.key_pairs(*r) });
+        }
+        out
+    }
+
+    /// Send the pending changes for review (or to run, when Safe Mode is off).
+    fn commit(&mut self, conn: &str, fx: &mut Fx) {
+        if self.busy(fx) {
+            return;
+        }
+        if self.pending() == 0 {
+            fx.note("Nothing to commit");
+            return;
+        }
+        let changes = self.changes();
+        self.send_commit(conn, changes, false, fx);
+    }
+
+    /// Send exactly `changes`; a confirmed send is the list the user was shown.
+    fn send_commit(&mut self, conn: &str, changes: Vec<ChangeSpec>, confirmed: bool, fx: &mut Fx) {
+        self.commit_seq += 1;
+        self.committing = true;
+        self.sent = changes.clone();
+        fx.actions.push(Action::Commit {
+            gen: self.gen,
+            conn: conn.to_string(),
+            tab: self.id,
+            seq: self.commit_seq,
+            schema: self.entry.schema.clone(),
+            table: self.entry.name.clone(),
+            changes,
+            confirmed,
+        });
+    }
+
+    fn discard(&mut self, fx: &mut Fx) {
+        if self.busy(fx) {
+            return;
+        }
+        let n = self.pending();
+        if n == 0 {
+            fx.note("Nothing to discard");
+        } else {
+            fx.dialog = Some(Dialog::Confirm {
+                title: "Discard changes".into(),
+                lines: vec![format!("Throw away {n} pending change{}?", if n == 1 { "" } else { "s" })],
+                yes: "Discard".into(),
+                then: Then::Discard(self.id),
+            });
+        }
+    }
+
+    fn add_row(&mut self, fx: &mut Fx) {
+        if self.busy(fx) {
+            return;
+        }
+        self.added.push(BTreeMap::new());
+        self.cur.0 = self.vrows() - 1;
+    }
+
+    fn delete_row(&mut self, fx: &mut Fx) {
+        if self.busy(fx) {
+            return;
+        }
+        let r = self.cur.0;
+        if r >= self.vrows() {
+            return;
+        }
+        if r >= self.rows.len() {
+            self.added.remove(r - self.rows.len());
+            self.cur.0 = self.cur.0.min(self.vrows().saturating_sub(1));
+        } else if !self.deleted.remove(&r) {
+            self.deleted.insert(r);
+        }
+    }
+
+    fn undo(&mut self, fx: &mut Fx) {
+        if self.busy(fx) {
+            return;
+        }
+        let (r, c) = self.cur;
+        if r < self.rows.len() {
+            if self.edits.remove(&(r, c)).is_none() {
+                self.deleted.remove(&r);
+            }
+        } else if let Some(m) = self.added.get_mut(r - self.rows.len()) {
+            m.remove(&c);
+        }
+    }
+
+    fn start_edit(&mut self, fx: &mut Fx) {
+        if self.busy(fx) {
+            self.swallow_until = Some(std::time::Instant::now() + SWALLOW);
+            return;
+        }
+        let (r, c) = self.cur;
+        if r >= self.vrows() || c >= self.columns.len() {
+            return;
+        }
+        if self.deleted.contains(&r) {
+            fx.warn("This row is marked for deletion; press u to undo that first");
+            return;
+        }
+        let v = self.cell(r, c);
+        self.editor = Some(CellEditor { row: r, col: c, null: v.is_none(), le: LineEdit::new(v.as_deref().unwrap_or("")) });
+    }
+
+    fn finish_edit(&mut self, accept: bool) {
+        let Some(ed) = self.editor.take() else { return };
+        if !accept {
+            return;
+        }
+        let new = if ed.null { None } else { Some(ed.le.text()) };
+        if ed.row < self.rows.len() {
+            let orig = self.rows[ed.row].get(ed.col).cloned().flatten();
+            if orig == new {
+                self.edits.remove(&(ed.row, ed.col));
+            } else {
+                self.edits.insert((ed.row, ed.col), new);
+            }
+        } else if let Some(m) = self.added.get_mut(ed.row - self.rows.len()) {
+            m.insert(ed.col, new);
+        }
+    }
+
+    /// Keep the cursor cell inside the grid viewport.
+    pub fn ensure_visible(&mut self, grid: Rect) {
+        let rows_vis = grid.height.saturating_sub(1) as usize;
+        if rows_vis > 0 {
+            if self.cur.0 < self.row_off {
+                self.row_off = self.cur.0;
+            } else if self.cur.0 >= self.row_off + rows_vis {
+                self.row_off = self.cur.0 + 1 - rows_vis;
+            }
+        }
+        let avail = grid.width.saturating_sub(self.gutter());
+        self.col_off = self.col_off.min(self.cur.1);
+        while self.col_off < self.cur.1 {
+            let vis = visible_cols(&self.widths, self.col_off, avail);
+            if vis.iter().any(|(i, _, w)| *i == self.cur.1 && *w == self.widths[*i]) {
+                break;
+            }
+            self.col_off += 1;
+        }
+    }
+
+    pub fn gutter(&self) -> u16 {
+        digits(self.vrows()) + 1
+    }
+
+    /// The row and column under a click inside the grid, if any.
+    fn cell_at(&self, grid: Rect, x: u16, y: u16) -> Option<(usize, usize)> {
+        if y <= grid.y || y >= grid.y + grid.height || x < grid.x + self.gutter() {
+            return None;
+        }
+        let r = self.row_off + (y - grid.y - 1) as usize;
+        let col = visible_cols(&self.widths, self.col_off, grid.width.saturating_sub(self.gutter()))
+            .into_iter()
+            .find(|(_, cx, w)| x >= grid.x + self.gutter() + cx && x < grid.x + self.gutter() + cx + w)?
+            .0;
+        (r < self.vrows()).then_some((r, col))
+    }
+
+    fn move_cur(&mut self, dr: isize, dc: isize, grid: Rect) {
+        let rows = self.vrows();
+        if rows > 0 {
+            self.cur.0 = (self.cur.0 as isize + dr).clamp(0, rows as isize - 1) as usize;
+        }
+        let cols = self.columns.len();
+        if cols > 0 {
+            self.cur.1 = (self.cur.1 as isize + dc).clamp(0, cols as isize - 1) as usize;
+        }
+        self.ensure_visible(grid);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SqlFocus {
+    Editor,
+    Results,
+}
+
+pub struct SqlTab {
+    pub id: u64,
+    pub gen: u64,
+    pub n: u64,
+    pub ta: TextArea<'static>,
+    pub focus: SqlFocus,
+    pub running: bool,
+    pub seq: u64,
+    pub error: Option<String>,
+    pub results: Vec<StmtResult>,
+    pub widths: Vec<Vec<u16>>,
+    pub active: usize,
+    pub ran: bool,
+    pub ms: u64,
+    pub row_off: usize,
+    pub col_off: usize,
+    /// What was last sent, kept so a Safe Mode confirmation can send the same text again.
+    pub last_sql: String,
+}
+
+impl SqlTab {
+    fn new(id: u64, gen: u64, n: u64) -> Self {
+        let mut ta = TextArea::default();
+        ta.set_cursor_line_style(ratatui::style::Style::default());
+        ta.set_placeholder_text("SELECT * FROM ...");
+        SqlTab {
+            id,
+            gen,
+            n,
+            ta,
+            focus: SqlFocus::Editor,
+            running: false,
+            seq: 0,
+            error: None,
+            results: Vec::new(),
+            widths: Vec::new(),
+            active: 0,
+            ran: false,
+            ms: 0,
+            row_off: 0,
+            col_off: 0,
+            last_sql: String::new(),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.ta.lines().join("\n")
+    }
+
+    /// The SQL to run: the selection if there is one, else the statement under the cursor.
+    pub fn current_sql(&self) -> String {
+        let lines = self.ta.lines();
+        if let Some(((r0, c0), (r1, c1))) = self.ta.selection_range() {
+            let mut out = String::new();
+            for (r, line) in lines.iter().enumerate().take(r1 + 1).skip(r0) {
+                let from = if r == r0 { c0 } else { 0 };
+                let to = if r == r1 { c1 } else { usize::MAX };
+                out.extend(line.chars().skip(from).take(to.saturating_sub(from)));
+                if r != r1 {
+                    out.push('\n');
+                }
+            }
+            if !out.trim().is_empty() {
+                return out;
+            }
+        }
+        let (row, col) = (self.ta.cursor().0, self.ta.cursor().1);
+        let pos: usize = lines.iter().take(row).map(|l| l.chars().count() + 1).sum::<usize>() + col;
+        statement_at(&self.text(), pos)
+    }
+
+    fn run(&mut self, conn: &str, all: bool, confirmed: bool, sql: Option<String>, fx: &mut Fx) {
+        let sql = sql.unwrap_or_else(|| if all { self.text() } else { self.current_sql() });
+        if sql.trim().is_empty() {
+            fx.note("Nothing to run");
+            return;
+        }
+        if self.running {
+            fx.warn(BUSY);
+            return;
+        }
+        self.seq += 1;
+        self.running = true;
+        self.last_sql = sql.clone();
+        fx.actions.push(Action::RunSql { gen: self.gen, conn: conn.to_string(), tab: self.id, seq: self.seq, sql, confirmed });
+    }
+
+    fn apply(&mut self, out: QueryOutcome) {
+        self.running = false;
+        self.error = None;
+        self.ran = true;
+        self.ms = out.ms;
+        self.widths = out
+            .results
+            .iter()
+            .map(|r| column_widths(&r.columns, &r.rows))
+            .collect();
+        self.results = out.results;
+        self.active = 0;
+        self.row_off = 0;
+        self.col_off = 0;
+    }
+
+    fn scroll_rows(&mut self, d: isize) {
+        let n = self.results.get(self.active).map_or(0, |r| r.rows.len());
+        self.row_off = (self.row_off as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+    }
+
+    fn scroll_cols(&mut self, d: isize) {
+        let n = self.widths.get(self.active).map_or(0, Vec::len);
+        self.col_off = (self.col_off as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+    }
+
+    fn switch_result(&mut self, d: isize) {
+        let n = self.results.len() as isize;
+        if n > 1 {
+            self.active = (self.active as isize + d).rem_euclid(n) as usize;
+            self.row_off = 0;
+            self.col_off = 0;
+        }
+    }
+}
+
+/// The statement around char offset `pos`: quotes and comments are respected, `;` ends one.
+/// On the blank space after the last `;` it is the statement before.
+pub fn statement_at(sql: &str, pos: usize) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut start, mut i) = (0usize, 0usize);
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' || ch == '`' {
+            quote = Some(ch);
+        } else if ch == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        } else if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        } else if ch == ';' {
+            spans.push((start, i));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    spans.push((start, chars.len()));
+    let text = |s: usize, e: usize| chars[s..e.min(chars.len())].iter().collect::<String>();
+    for (s, e) in &spans {
+        if pos <= *e && !text(*s, *e).trim().is_empty() {
+            return text(*s, *e);
+        }
+    }
+    spans
+        .iter()
+        .rev()
+        .find(|(s, e)| *e <= pos && !text(*s, *e).trim().is_empty())
+        .map(|(s, e)| text(*s, *e))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- the workspace
+
+pub struct Workspace {
+    pub gen: u64,
+    /// Bumped by every Safe Mode change; a re-read of the connection older than that is stale.
+    pub safe_epoch: u64,
+    pub conn: ConnItem,
+    pub tables: Vec<TableEntry>,
+    pub tsel: usize,
+    pub tscroll: usize,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub focus: Focus,
+    pub left_user: Option<u16>,
+    pub drag: bool,
+    sql_count: u64,
+}
+
+fn ctrl(k: &KeyEvent) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+impl Workspace {
+    pub fn new(o: Opened) -> Self {
+        Workspace {
+            gen: next_id(),
+            safe_epoch: 0,
+            conn: o.connection,
+            tables: o.tables,
+            tsel: 0,
+            tscroll: 0,
+            tabs: Vec::new(),
+            active: 0,
+            focus: Focus::Tables,
+            left_user: None,
+            drag: false,
+            sql_count: 0,
+        }
+    }
+
+    /// True for a plain printable key that must be dropped (see `DataTab::swallow_until`).
+    pub fn swallows(&self, k: &KeyEvent) -> bool {
+        let plain = matches!(k.code, KeyCode::Char(_)) && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        plain && matches!(self.tab(), Some(Tab::Data(d)) if d.editor.is_none() && d.swallow_until.is_some_and(|t| std::time::Instant::now() < t))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.conn.conn.id
+    }
+
+    pub fn safe_label(&self) -> &'static str {
+        match self.conn.conn.safe_mode {
+            0 => "Safe: off",
+            1 => "Safe: ask",
+            _ => "Safe: read-only",
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.tabs.iter().any(|t| t.pending() > 0)
+    }
+
+    pub fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn find(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id() == id)
+    }
+
+    /// Titles of the tab bar, scrolled so the active tab shows, then the `[+ SQL]` button.
+    pub fn tab_hits(&self, bar: Rect) -> (Vec<TabHit>, Rect) {
+        let sizes: Vec<u16> = self.tabs.iter().map(|t| width(&truncate(&t.title(), 16)) as u16 + 4).collect();
+        let room = bar.width.saturating_sub(7);
+        let mut first = 0;
+        while first < self.active && sizes[first..=self.active].iter().sum::<u16>() > room {
+            first += 1;
+        }
+        let mut x = bar.x;
+        let mut hits = Vec::new();
+        for (i, w) in sizes.iter().enumerate().skip(first) {
+            if x + w > bar.x + room {
+                break;
+            }
+            hits.push(TabHit { index: i, title: Rect::new(x, bar.y, *w - 2, 1), close: Rect::new(x + *w - 2, bar.y, 2, 1) });
+            x += w;
+        }
+        (hits, Rect::new(x, bar.y, 7.min((bar.x + bar.width).saturating_sub(x)), 1))
+    }
+
+    fn open_table(&mut self, idx: usize, fx: &mut Fx) {
+        let Some(entry) = self.tables.get(idx).cloned() else { return };
+        self.tsel = idx;
+        self.focus = Focus::Content;
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Data(d) if d.entry.name == entry.name && d.entry.schema == entry.schema)) {
+            self.active = i;
+            return;
+        }
+        let mut t = DataTab::new(next_id(), self.gen, entry);
+        t.request(&self.conn.conn.id.clone(), 0, fx);
+        self.tabs.push(Tab::Data(Box::new(t)));
+        self.active = self.tabs.len() - 1;
+    }
+
+    pub fn new_sql(&mut self) {
+        self.sql_count += 1;
+        self.tabs.push(Tab::Sql(Box::new(SqlTab::new(next_id(), self.gen, self.sql_count))));
+        self.active = self.tabs.len() - 1;
+        self.focus = Focus::Content;
+    }
+
+    fn close_tab(&mut self, i: usize, fx: &mut Fx) {
+        let Some(t) = self.tabs.get(i) else { return };
+        if let Tab::Sql(s) = t {
+            if !s.text().trim().is_empty() {
+                fx.dialog = Some(Dialog::Confirm {
+                    title: "Close tab".into(),
+                    lines: vec![format!("Close SQL {} and drop its text?", s.n)],
+                    yes: "Close".into(),
+                    then: Then::CloseTab(s.id),
+                });
+                return;
+            }
+        }
+        if t.pending() > 0 {
+            fx.dialog = Some(Dialog::Confirm {
+                title: "Close tab".into(),
+                lines: vec![format!("\"{}\" has {} pending change(s). Close and discard them?", t.title(), t.pending())],
+                yes: "Close".into(),
+                then: Then::CloseTab(t.id()),
+            });
+            return;
+        }
+        self.tabs.remove(i);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+        if self.tabs.is_empty() {
+            self.focus = Focus::Tables;
+        }
+    }
+
+    pub fn close_tab_id(&mut self, id: u64) {
+        if let Some(i) = self.tabs.iter().position(|t| t.id() == id) {
+            if let Some(Tab::Data(d)) = self.tabs.get_mut(i) {
+                d.clear_pending();
+            }
+            self.tabs.remove(i);
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len().saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn discard(&mut self, id: u64) {
+        if let Some(Tab::Data(d)) = self.find(id) {
+            d.clear_pending();
+        }
+    }
+
+    /// Send the changes the dialog showed, not whatever the tab holds now.
+    pub fn commit_confirmed(&mut self, id: u64, changes: Vec<ChangeSpec>, fx: &mut Fx) {
+        let conn = self.conn.conn.id.clone();
+        if let Some(Tab::Data(d)) = self.find(id) {
+            if d.busy(fx) {
+                return;
+            }
+            d.send_commit(&conn, changes, true, fx);
+        }
+    }
+
+    pub fn run_confirmed(&mut self, id: u64, sql: String, fx: &mut Fx) {
+        let conn = self.conn.conn.id.clone();
+        if let Some(Tab::Sql(s)) = self.find(id) {
+            s.run(&conn, false, true, Some(sql), fx);
+        }
+    }
+
+    fn switch_tab(&mut self, d: isize) {
+        let n = self.tabs.len() as isize;
+        if n > 0 {
+            self.active = (self.active as isize + d).rem_euclid(n) as usize;
+        }
+    }
+
+    fn cycle_focus(&mut self) {
+        match (self.focus, self.tabs.get_mut(self.active)) {
+            (Focus::Tables, Some(_)) => {
+                self.focus = Focus::Content;
+                if let Some(Tab::Sql(s)) = self.tabs.get_mut(self.active) {
+                    s.focus = SqlFocus::Editor;
+                }
+            }
+            (Focus::Content, Some(Tab::Sql(s))) if s.focus == SqlFocus::Editor => s.focus = SqlFocus::Results,
+            _ => self.focus = Focus::Tables,
+        }
+    }
+
+    /// True when keys should go to a text field, not be read as commands.
+    pub fn typing(&self) -> bool {
+        if self.focus != Focus::Content {
+            return false;
+        }
+        match self.tab() {
+            Some(Tab::Data(d)) => d.editor.is_some() || d.filter_edit.is_some(),
+            Some(Tab::Sql(s)) => s.focus == SqlFocus::Editor,
+            None => false,
+        }
+    }
+
+    // ------------------------------------------------------------ results of core calls
+
+    pub fn on_page(&mut self, tab: u64, seq: u64, res: Result<Page, CoreError>) {
+        if let Some(Tab::Data(d)) = self.find(tab) {
+            if d.seq != seq {
+                return;
+            }
+            match res {
+                Ok(p) => d.apply_page(p),
+                Err(e) => {
+                    d.loading = false;
+                    d.error = Some(e.message);
+                }
+            }
+        }
+    }
+
+    pub fn on_query(&mut self, tab: u64, seq: u64, res: Result<QueryOutcome, CoreError>, fx: &mut Fx) {
+        let id = self.conn.conn.id.clone();
+        let gen = self.gen;
+        fx.actions.push(Action::RefreshConn { gen, epoch: self.safe_epoch, id });
+        let name = self.conn.conn.name.clone();
+        let Some(Tab::Sql(s)) = self.find(tab) else { return };
+        if s.seq != seq {
+            return;
+        }
+        match res {
+            Ok(o) => s.apply(o),
+            Err(e) => {
+                s.running = false;
+                if let Some(sql) = e.needs_confirm {
+                    fx.dialog = Some(Dialog::Review {
+                        conn: name,
+                        statements: sql,
+                        yes: "Run".into(),
+                        then: Then::RunSql(tab, s.last_sql.clone()),
+                        scroll: 0,
+                    });
+                } else {
+                    s.error = Some(e.message);
+                    s.ran = true;
+                    s.results.clear();
+                }
+            }
+        }
+    }
+
+    pub fn on_committed(&mut self, tab: u64, seq: u64, res: Result<Committed, CoreError>, fx: &mut Fx) {
+        let conn = self.conn.conn.id.clone();
+        let gen = self.gen;
+        fx.actions.push(Action::RefreshConn { gen, epoch: self.safe_epoch, id: conn.clone() });
+        let name = self.conn.conn.name.clone();
+        let Some(Tab::Data(d)) = self.find(tab) else { return };
+        if d.commit_seq != seq || !d.committing {
+            return;
+        }
+        d.committing = false;
+        match res {
+            Ok(c) => {
+                fx.note(format!("Committed {} statement(s), {} row(s) affected", c.sql.len(), c.affected));
+                d.clear_pending();
+                d.request(&conn, d.page, fx);
+            }
+            Err(e) => match e.needs_confirm {
+                Some(sql) => {
+                    // What is shown is what a yes sends: the changes of this very request.
+                    let changes = std::mem::take(&mut d.sent);
+                    fx.dialog = Some(Dialog::Review {
+                        conn: name,
+                        statements: sql,
+                        yes: "Run".into(),
+                        then: Then::Commit { tab, changes },
+                        scroll: 0,
+                    })
+                }
+                None => {
+                    fx.dialog = Some(Dialog::Message { title: "Commit failed".into(), lines: vec![e.message] });
+                }
+            },
+        }
+    }
+
+    /// Show the Safe Mode choice and re-read the level, which another process may have changed.
+    pub fn open_safe(&self, fx: &mut Fx) {
+        fx.dialog = Some(Dialog::Safe { sel: self.conn.conn.safe_mode });
+        fx.actions.push(Action::RefreshConn { gen: self.gen, epoch: self.safe_epoch, id: self.conn.conn.id.clone() });
+    }
+
+    /// Text pasted into the focused field: one line in the cell and filter editors, as typed
+    /// (newlines kept) in the SQL editor, ignored anywhere else.
+    pub fn on_paste(&mut self, text: &str) {
+        if self.focus != Focus::Content {
+            return;
+        }
+        match self.tabs.get_mut(self.active) {
+            Some(Tab::Data(d)) => {
+                if let Some(e) = d.editor.as_mut() {
+                    e.le.paste(text);
+                    e.null = false;
+                } else if let Some(f) = d.filter_edit.as_mut() {
+                    f.paste(text);
+                }
+            }
+            Some(Tab::Sql(s)) if s.focus == SqlFocus::Editor => {
+                s.ta.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ keys
+
+    pub fn on_key(&mut self, k: KeyEvent, size: Rect, fx: &mut Fx) {
+        let g = geo(size, self.left_user);
+        let conn = self.conn.conn.id.clone();
+        let c = ctrl(&k);
+        // Keys that work wherever the focus is.
+        match k.code {
+            KeyCode::F(1) => return fx.help = true,
+            KeyCode::F(3) => return fx.disconnect = true,
+            KeyCode::F(4) => return self.open_safe(fx),
+            KeyCode::F(5) | KeyCode::F(6) => return self.run_key(&conn, k.code == KeyCode::F(6), fx),
+            KeyCode::F(7) => return self.switch_tab(-1),
+            KeyCode::F(8) => return self.switch_tab(1),
+            // Mac F-keys are media keys by default: the same commands on Ctrl.
+            KeyCode::PageUp if c => return self.switch_tab(-1),
+            KeyCode::PageDown if c => return self.switch_tab(1),
+            // Ctrl+A/E/W/K/U are editing keys: while a text field has the focus they belong to
+            // it, so run-all is Ctrl+G and Ctrl+W closes a tab only outside text fields.
+            KeyCode::Char('r') if c && !self.cell_or_filter_open() => return self.run_key(&conn, false, fx),
+            KeyCode::Char('g') if c => return self.run_key(&conn, true, fx),
+            KeyCode::Char('t') if c && !self.cell_or_filter_open() => return self.open_safe(fx),
+            KeyCode::Char('w') if c && !self.typing() => return self.close_tab(self.active, fx),
+            KeyCode::Tab | KeyCode::BackTab if !self.cell_or_filter_open() => return self.cycle_focus(),
+            KeyCode::Char('s') if c => return self.commit_key(&conn, fx),
+            KeyCode::Char('z') if c => {
+                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
+                    d.finish_edit(false);
+                    d.discard(fx);
+                }
+                return;
+            }
+            KeyCode::Enter if c => return self.run_key(&conn, false, fx),
+            _ => {}
+        }
+        if !self.typing() {
+            match k.code {
+                KeyCode::Char('?') => return fx.help = true,
+                KeyCode::Char('s') => return self.open_safe(fx),
+                KeyCode::Char('d') => return fx.disconnect = true,
+                KeyCode::Char('n') => return self.new_sql(),
+                KeyCode::Char('x') if self.focus == Focus::Content => return self.close_tab(self.active, fx),
+                _ => {}
+            }
+        }
+        match self.focus {
+            Focus::Tables => self.tables_key(k, g, fx),
+            Focus::Content => {
+                let content = g.content;
+                match self.tabs.get_mut(self.active) {
+                    Some(Tab::Data(d)) => data_key(d, k, content, &conn, fx),
+                    Some(Tab::Sql(s)) => {
+                        if sql_key(s, k) {
+                            self.focus = Focus::Tables;
+                        }
+                    }
+                    None => {
+                        self.focus = Focus::Tables;
+                    }
+                }
+            }
+        }
+    }
+
+    fn cell_or_filter_open(&self) -> bool {
+        matches!(self.tab(), Some(Tab::Data(d)) if d.editor.is_some() || d.filter_edit.is_some())
+    }
+
+    fn commit_key(&mut self, conn: &str, fx: &mut Fx) {
+        if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
+            d.finish_edit(true);
+            d.commit(conn, fx);
+        }
+    }
+
+    fn run_key(&mut self, conn: &str, all: bool, fx: &mut Fx) {
+        match self.tabs.get_mut(self.active) {
+            Some(Tab::Sql(s)) => s.run(conn, all, false, None, fx),
+            _ => fx.note("Open a SQL tab (n) to run a query"),
+        }
+    }
+
+    fn tables_key(&mut self, k: KeyEvent, g: WsGeo, fx: &mut Fx) {
+        let rows = g.left.height.saturating_sub(1) as usize;
+        let n = self.tables.len();
+        let step = |sel: usize, d: isize| (sel as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+        match k.code {
+            KeyCode::Up => self.tsel = step(self.tsel, -1),
+            KeyCode::Down => self.tsel = step(self.tsel, 1),
+            KeyCode::PageUp => self.tsel = step(self.tsel, -(rows as isize)),
+            KeyCode::PageDown => self.tsel = step(self.tsel, rows as isize),
+            KeyCode::Home => self.tsel = 0,
+            KeyCode::End => self.tsel = n.saturating_sub(1),
+            KeyCode::Left => self.switch_tab(-1),
+            KeyCode::Right => self.switch_tab(1),
+            KeyCode::Enter => self.open_table(self.tsel, fx),
+            _ => {}
+        }
+        if rows > 0 {
+            if self.tsel < self.tscroll {
+                self.tscroll = self.tsel;
+            } else if self.tsel >= self.tscroll + rows {
+                self.tscroll = self.tsel + 1 - rows;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ mouse
+
+    pub fn on_mouse(&mut self, m: MouseEvent, size: Rect, double: bool, fx: &mut Fx) {
+        let g = geo(size, self.left_user);
+        let conn = self.conn.conn.id.clone();
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::Up(MouseButton::Left) => self.drag = false,
+            MouseEventKind::Drag(MouseButton::Left) if self.drag => {
+                self.left_user = Some(x.clamp(8, size.width.saturating_sub(24).max(8)));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if contains(g.top, x, y) {
+                    let placed = top_buttons(g.top, self.safe_label());
+                    match hit(&placed, x, y) {
+                        Some(TopBtn::Safe) => self.open_safe(fx),
+                        Some(TopBtn::Disconnect) => fx.disconnect = true,
+                        Some(TopBtn::Help) => fx.help = true,
+                        None => {}
+                    }
+                } else if contains(g.divider, x, y) {
+                    self.drag = true;
+                } else if contains(g.left, x, y) {
+                    self.focus = Focus::Tables;
+                    if y > g.left.y {
+                        let i = self.tscroll + (y - g.left.y - 1) as usize;
+                        if i < self.tables.len() {
+                            self.open_table(i, fx);
+                        }
+                    }
+                } else if contains(g.tabbar, x, y) {
+                    let (hits, plus) = self.tab_hits(g.tabbar);
+                    if contains(plus, x, y) {
+                        self.new_sql();
+                    } else if let Some(h) = hits.iter().find(|h| contains(h.close, x, y)) {
+                        self.close_tab(h.index, fx);
+                    } else if let Some(h) = hits.iter().find(|h| contains(h.title, x, y)) {
+                        self.active = h.index;
+                        self.focus = Focus::Content;
+                    }
+                } else if contains(g.content, x, y) {
+                    self.focus = Focus::Content;
+                    match self.tabs.get_mut(self.active) {
+                        Some(Tab::Data(d)) => data_click(d, x, y, g.content, double, &conn, fx),
+                        Some(Tab::Sql(s)) => sql_click(s, x, y, g.content, &conn, fx),
+                        None => {}
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                let d: isize = match m.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => -3,
+                    _ => 3,
+                };
+                let horizontal = matches!(m.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight) || m.modifiers.contains(KeyModifiers::SHIFT);
+                if contains(g.left, x, y) {
+                    let max = self.tables.len().saturating_sub(g.left.height.saturating_sub(1) as usize);
+                    self.tscroll = (self.tscroll as isize + d).clamp(0, max as isize) as usize;
+                } else if contains(g.content, x, y) {
+                    match self.tabs.get_mut(self.active) {
+                        Some(Tab::Data(t)) => {
+                            if horizontal {
+                                t.col_off = (t.col_off as isize + d.signum()).clamp(0, t.columns.len().saturating_sub(1) as isize) as usize;
+                            } else {
+                                t.row_off = (t.row_off as isize + d).clamp(0, t.vrows().saturating_sub(1) as isize) as usize;
+                            }
+                        }
+                        Some(Tab::Sql(s)) => {
+                            let sg = sql_geo(g.content);
+                            if contains(sg.editor, x, y) {
+                                s.ta.scroll((d as i16, 0));
+                            } else if horizontal {
+                                s.scroll_cols(d.signum());
+                            } else {
+                                s.scroll_rows(d);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- per-tab keys and clicks
+
+fn data_key(d: &mut DataTab, k: KeyEvent, content: Rect, conn: &str, fx: &mut Fx) {
+    let g = data_geo(content);
+    if d.editor.is_some() {
+        match k.code {
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::ALT) => {
+                if let Some(e) = d.editor.as_mut() {
+                    e.le.ta.insert_newline();
+                    e.null = false;
+                }
+            }
+            KeyCode::Enter => d.finish_edit(true),
+            KeyCode::Esc => d.finish_edit(false),
+            KeyCode::Char('n') if ctrl(&k) => {
+                if let Some(e) = d.editor.as_mut() {
+                    e.null = !e.null;
+                }
+            }
+            _ => {
+                if let Some(e) = d.editor.as_mut() {
+                    if e.le.key(k) {
+                        e.null = false;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if d.filter_edit.is_some() {
+        match k.code {
+            KeyCode::Enter => {
+                let text = d.filter_edit.as_ref().map(LineEdit::text).unwrap_or_default();
+                if d.blocked(fx) {
+                } else if d.apply_filter(&text, conn, fx) {
+                    d.filter_edit = None;
+                }
+            }
+            KeyCode::Esc => d.filter_edit = None,
+            _ => {
+                if let Some(e) = d.filter_edit.as_mut() {
+                    e.key(k);
+                }
+            }
+        }
+        return;
+    }
+    match k.code {
+        KeyCode::Up => d.move_cur(-1, 0, g.grid),
+        KeyCode::Down => d.move_cur(1, 0, g.grid),
+        KeyCode::Left => d.move_cur(0, -1, g.grid),
+        KeyCode::Right => d.move_cur(0, 1, g.grid),
+        KeyCode::PageUp => d.move_cur(-(g.grid.height.saturating_sub(2) as isize), 0, g.grid),
+        KeyCode::PageDown => d.move_cur(g.grid.height.saturating_sub(2) as isize, 0, g.grid),
+        KeyCode::Home => {
+            d.cur.1 = 0;
+            d.ensure_visible(g.grid);
+        }
+        KeyCode::End => {
+            d.cur.1 = d.columns.len().saturating_sub(1);
+            d.ensure_visible(g.grid);
+        }
+        KeyCode::Enter | KeyCode::Char('e') => d.start_edit(fx),
+        KeyCode::Char('+') | KeyCode::Insert => {
+            d.add_row(fx);
+            d.ensure_visible(g.grid);
+        }
+        KeyCode::Char('-') | KeyCode::Delete => d.delete_row(fx),
+        KeyCode::Char('u') => d.undo(fx),
+        KeyCode::Char('[') => {
+            if d.page > 0 {
+                d.goto_page(conn, d.page - 1, fx)
+            }
+        }
+        KeyCode::Char(']') => d.goto_page(conn, d.page + 1, fx),
+        KeyCode::Char('o') => d.toggle_sort(d.cur.1, conn, fx),
+        KeyCode::Char('f') => d.open_filter(fx),
+        KeyCode::Char('r') => d.reload(conn, fx),
+        _ => {}
+    }
+}
+
+fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn: &str, fx: &mut Fx) {
+    let g = data_geo(content);
+    let (one, two) = data_buttons(&g, d.pending());
+    if contains(g.tb1, x, y) || contains(g.tb2, x, y) {
+        d.finish_edit(true);
+        let b = hit(&one, x, y).or_else(|| hit(&two, x, y));
+        match b {
+            Some(DBtn::Prev) => {
+                if d.page > 0 {
+                    d.goto_page(conn, d.page - 1, fx)
+                }
+            }
+            Some(DBtn::Next) => d.goto_page(conn, d.page + 1, fx),
+            Some(DBtn::Reload) => d.reload(conn, fx),
+            Some(DBtn::Filter) => d.open_filter(fx),
+            Some(DBtn::Add) => {
+                d.add_row(fx);
+                d.ensure_visible(g.grid);
+            }
+            Some(DBtn::Del) => d.delete_row(fx),
+            Some(DBtn::Commit) => d.commit(conn, fx),
+            Some(DBtn::Discard) => d.discard(fx),
+            None => {}
+        }
+        return;
+    }
+    if y == g.grid.y && contains(g.grid, x, y) {
+        // Header: sort by the column under the click.
+        let gutter = d.gutter();
+        let hit_col = visible_cols(&d.widths, d.col_off, g.grid.width.saturating_sub(gutter))
+            .into_iter()
+            .find(|(_, cx, w)| x >= g.grid.x + gutter + cx && x < g.grid.x + gutter + cx + w)
+            .map(|c| c.0);
+        if let Some(c) = hit_col {
+            d.finish_edit(true);
+            d.cur.1 = c;
+            d.toggle_sort(c, conn, fx);
+        }
+        return;
+    }
+    if let Some((r, c)) = d.cell_at(g.grid, x, y) {
+        let same = d.cur == (r, c);
+        if d.editor.is_some() && !(same && d.editor.as_ref().is_some_and(|e| e.row == r && e.col == c)) {
+            d.finish_edit(true);
+        }
+        d.cur = (r, c);
+        if double && same {
+            d.start_edit(fx);
+        }
+    }
+}
+
+/// Returns true when the key asks to leave the tab for the tables pane.
+fn sql_key(s: &mut SqlTab, k: KeyEvent) -> bool {
+    match s.focus {
+        SqlFocus::Editor => {
+            if k.code == KeyCode::Esc {
+                return true;
+            }
+            let input = Input::from(k);
+            if input.key != Key::Null {
+                s.ta.input(input);
+            }
+        }
+        SqlFocus::Results => match k.code {
+            KeyCode::Up => s.scroll_rows(-1),
+            KeyCode::Down => s.scroll_rows(1),
+            KeyCode::PageUp => s.scroll_rows(-10),
+            KeyCode::PageDown => s.scroll_rows(10),
+            KeyCode::Left => s.scroll_cols(-1),
+            KeyCode::Right => s.scroll_cols(1),
+            KeyCode::Char('[') => s.switch_result(-1),
+            KeyCode::Char(']') => s.switch_result(1),
+            KeyCode::Esc => s.focus = SqlFocus::Editor,
+            _ => {}
+        },
+    }
+    false
+}
+
+fn sql_click(s: &mut SqlTab, x: u16, y: u16, content: Rect, conn: &str, fx: &mut Fx) {
+    let g = sql_geo(content);
+    let (run, nav) = sql_buttons(&g, s.results.len());
+    if contains(g.toolbar, x, y) {
+        match hit(&run, x, y) {
+            Some(SBtn::Run) => s.run(conn, false, false, None, fx),
+            Some(SBtn::RunAll) => s.run(conn, true, false, None, fx),
+            _ => {}
+        }
+    } else if contains(g.res_head, x, y) {
+        match hit(&nav, x, y) {
+            Some(SBtn::PrevResult) => s.switch_result(-1),
+            Some(SBtn::NextResult) => s.switch_result(1),
+            _ => {}
+        }
+    } else if contains(g.editor, x, y) {
+        s.focus = SqlFocus::Editor;
+        let (so_r, so_c) = s.ta.scroll_offset();
+        let row = (so_r as usize + (y - g.editor.y) as usize).min(s.ta.lines().len().saturating_sub(1));
+        let col = so_c as usize + (x - g.editor.x) as usize;
+        s.ta.move_cursor(CursorMove::Jump(row as u16, col as u16));
+    } else if contains(g.res_grid, x, y) || contains(g.res_head, x, y) {
+        s.focus = SqlFocus::Results;
+    }
+}
