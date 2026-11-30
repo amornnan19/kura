@@ -2,7 +2,7 @@
 //! reacts to input by changing its own state and filling an `Fx` (actions for the runner,
 //! a status line, a dialog to open); nothing here touches the database.
 
-use super::app::{Action, Dialog, Fx, Then};
+use super::app::{Action, Dialog, Fx, Then, ValueDlg, ValueTarget};
 use super::model::*;
 use super::widgets::*;
 use crate::core::CoreError;
@@ -201,6 +201,29 @@ impl Tab {
             Tab::Sql(_) => 0,
         }
     }
+}
+
+/// Where the inline editor of `ed` is drawn: at its cell, at least 24 wide, to the grid's edge.
+/// None while the cell is scrolled out of sight.
+pub fn editor_rect(d: &DataTab, grid: Rect, ed: &CellEditor) -> Option<Rect> {
+    let gutter = d.gutter();
+    let (_, cx, w) = visible_cols(&d.widths, d.col_off, grid.width.saturating_sub(gutter)).into_iter().find(|(i, _, _)| *i == ed.col)?;
+    if ed.row < d.row_off || ed.row >= d.row_off + grid.height.saturating_sub(1) as usize {
+        return None;
+    }
+    let x = grid.x + gutter + cx;
+    let y = grid.y + 1 + (ed.row - d.row_off) as u16;
+    let ew = w.max(24).min((grid.x + grid.width).saturating_sub(x));
+    Some(Rect::new(x, y, ew, 1))
+}
+
+/// The editor's rect split into the text and the `[⤢]` marker that opens the value dialog.
+/// A rect too narrow for both is all text.
+pub fn editor_split(r: Rect) -> (Rect, Option<Rect>) {
+    if r.width < 12 {
+        return (r, None);
+    }
+    (Rect::new(r.x, r.y, r.width - 3, 1), Some(Rect::new(r.x + r.width - 3, r.y, 3, 1)))
 }
 
 pub struct CellEditor {
@@ -547,21 +570,78 @@ impl DataTab {
         }
     }
 
-    fn start_edit(&mut self, fx: &mut Fx) {
+    /// The cursor cell when it may be edited now; otherwise says why not.
+    fn editable_cell(&mut self, fx: &mut Fx) -> Option<(usize, usize)> {
         if self.busy(fx) {
             self.swallow_until = Some(std::time::Instant::now() + SWALLOW);
-            return;
+            return None;
         }
         let (r, c) = self.cur;
         if r >= self.vrows() || c >= self.columns.len() {
-            return;
+            return None;
         }
         if self.deleted.contains(&r) {
             fx.warn("This row is marked for deletion; press u to undo that first");
+            return None;
+        }
+        Some((r, c))
+    }
+
+    /// Edit the cursor cell: inline, or in the value dialog when the value does not fit its column.
+    fn start_edit(&mut self, fx: &mut Fx) {
+        let Some((r, c)) = self.editable_cell(fx) else { return };
+        let v = self.cell(r, c);
+        if let Some(text) = v.as_deref().filter(|t| self.needs_dialog(t, c)) {
+            fx.dialog = Some(Dialog::Value(Box::new(self.new_value(r, c, text, false))));
             return;
         }
-        let v = self.cell(r, c);
         self.editor = Some(CellEditor { row: r, col: c, null: v.is_none(), le: LineEdit::new(v.as_deref().unwrap_or("")) });
+    }
+
+    /// Open the value dialog on the cursor cell (key `v`).
+    fn open_value(&mut self, fx: &mut Fx) {
+        let Some((r, c)) = self.editable_cell(fx) else { return };
+        let v = self.cell(r, c);
+        fx.dialog = Some(Dialog::Value(Box::new(self.new_value(r, c, v.as_deref().unwrap_or(""), v.is_none()))));
+    }
+
+    /// True when `text` would not show whole in column `c`, or has line breaks.
+    fn needs_dialog(&self, text: &str, c: usize) -> bool {
+        text.contains(['\n', '\r']) || width(text) > self.widths.get(c).copied().unwrap_or(28) as usize
+    }
+
+    /// A value dialog for cell (r, c) starting with `text` (or NULL); changes are measured
+    /// against the value the cell holds now.
+    fn new_value(&self, r: usize, c: usize, text: &str, null: bool) -> ValueDlg {
+        let col = &self.columns[c];
+        let ty = col.data_type.to_lowercase();
+        let binary = ["bytea", "blob", "binary"].iter().any(|t| ty.contains(t));
+        let title = format!("{}.{} · row {}", self.entry.label(), col.name, r + 1);
+        ValueDlg::new(title, Some(ValueTarget { tab: self.id, row: r, col: c }), text, null, self.cell(r, c), binary)
+    }
+
+    /// Move what the inline editor holds (plus `paste`, typed in at the cursor) into the dialog.
+    fn editor_to_value(&mut self, paste: Option<&str>, fx: &mut Fx) {
+        let Some(ed) = self.editor.take() else { return };
+        if ed.col >= self.columns.len() {
+            return;
+        }
+        let (line, col) = (ed.le.ta.cursor().0 as u16, ed.le.ta.cursor().1 as u16);
+        let mut v = self.new_value(ed.row, ed.col, &ed.le.text(), ed.null);
+        v.ta.move_cursor(CursorMove::Jump(line, col));
+        if let Some(p) = paste {
+            v.paste(p);
+        }
+        fx.dialog = Some(Dialog::Value(Box::new(v)));
+    }
+
+    /// True when `text`, pasted into the inline editor, would not fit its text area.
+    fn paste_overflows(&self, text: &str, grid: Rect) -> bool {
+        let Some(ed) = &self.editor else { return false };
+        let room = editor_rect(self, grid, ed).map_or(21, |r| editor_split(r).0.width) as usize;
+        let text = text.trim_end_matches(['\n', '\r']);
+        let flat = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).count();
+        text.contains(['\n', '\r']) || width(&ed.le.text()) + flat >= room
     }
 
     fn finish_edit(&mut self, accept: bool) {
@@ -570,16 +650,39 @@ impl DataTab {
             return;
         }
         let new = if ed.null { None } else { Some(ed.le.text()) };
-        if ed.row < self.rows.len() {
-            let orig = self.rows[ed.row].get(ed.col).cloned().flatten();
+        self.store_value(ed.row, ed.col, new);
+    }
+
+    /// Record `new` as the value of a cell: a pending edit unless it equals the stored value.
+    fn store_value(&mut self, row: usize, col: usize, new: Option<String>) {
+        if row < self.rows.len() {
+            let orig = self.rows[row].get(col).cloned().flatten();
             if orig == new {
-                self.edits.remove(&(ed.row, ed.col));
+                self.edits.remove(&(row, col));
             } else {
-                self.edits.insert((ed.row, ed.col), new);
+                self.edits.insert((row, col), new);
             }
-        } else if let Some(m) = self.added.get_mut(ed.row - self.rows.len()) {
-            m.insert(ed.col, new);
+        } else if let Some(m) = self.added.get_mut(row - self.rows.len()) {
+            m.insert(col, new);
         }
+    }
+
+    /// Apply the value dialog: as an inline edit would, refused while loading or committing.
+    fn apply_value(&mut self, row: usize, col: usize, new: Option<String>, fx: &mut Fx) -> bool {
+        if self.busy(fx) {
+            return false;
+        }
+        if row >= self.vrows() || col >= self.columns.len() || self.deleted.contains(&row) {
+            fx.warn("That cell is no longer there to edit");
+            return false;
+        }
+        self.store_value(row, col, new);
+        if self.is_edited(row, col) {
+            fx.note("Applied — press Ctrl+S again to commit");
+        } else {
+            fx.note("Value left as it was");
+        }
+        true
     }
 
     /// Keep the cursor cell inside the grid viewport.
@@ -655,6 +758,8 @@ pub struct SqlTab {
     pub ms: u64,
     pub row_off: usize,
     pub col_off: usize,
+    /// The selected result cell (row, column).
+    pub cur: (usize, usize),
     /// What was last sent, kept so a Safe Mode confirmation can send the same text again.
     pub last_sql: String,
 }
@@ -680,6 +785,7 @@ impl SqlTab {
             ms: 0,
             row_off: 0,
             col_off: 0,
+            cur: (0, 0),
             last_sql: String::new(),
         }
     }
@@ -740,11 +846,73 @@ impl SqlTab {
         self.active = 0;
         self.row_off = 0;
         self.col_off = 0;
+        self.cur = (0, 0);
     }
 
-    fn scroll_rows(&mut self, d: isize) {
+    /// Move the selected result cell and scroll so it shows.
+    fn move_cur(&mut self, dr: isize, dc: isize, content: Rect) {
+        let Some(r) = self.results.get(self.active) else { return };
+        let (nrows, ncols) = (r.rows.len(), r.columns.len());
+        if nrows > 0 {
+            self.cur.0 = (self.cur.0 as isize + dr).clamp(0, nrows as isize - 1) as usize;
+        }
+        if ncols > 0 {
+            self.cur.1 = (self.cur.1 as isize + dc).clamp(0, ncols as isize - 1) as usize;
+        }
+        let g = sql_geo(content).res_grid;
+        let rows_vis = g.height.saturating_sub(1) as usize;
+        if rows_vis > 0 {
+            if self.cur.0 < self.row_off {
+                self.row_off = self.cur.0;
+            } else if self.cur.0 >= self.row_off + rows_vis {
+                self.row_off = self.cur.0 + 1 - rows_vis;
+            }
+        }
+        let avail = g.width.saturating_sub(digits(nrows) + 1);
+        let widths = &self.widths[self.active];
+        self.col_off = self.col_off.min(self.cur.1);
+        while self.col_off < self.cur.1 {
+            let vis = visible_cols(widths, self.col_off, avail);
+            if vis.iter().any(|(i, _, w)| *i == self.cur.1 && *w == widths[*i]) {
+                break;
+            }
+            self.col_off += 1;
+        }
+    }
+
+    /// The result cell under a click inside the result grid, if any.
+    fn cell_at(&self, grid: Rect, x: u16, y: u16) -> Option<(usize, usize)> {
+        let r = self.results.get(self.active)?;
+        let gutter = digits(r.rows.len()) + 1;
+        if y <= grid.y || y >= grid.y + grid.height || x < grid.x + gutter {
+            return None;
+        }
+        let row = self.row_off + (y - grid.y - 1) as usize;
+        let col = visible_cols(&self.widths[self.active], self.col_off, grid.width.saturating_sub(gutter))
+            .into_iter()
+            .find(|(_, cx, w)| x >= grid.x + gutter + cx && x < grid.x + gutter + cx + w)?
+            .0;
+        (row < r.rows.len()).then_some((row, col))
+    }
+
+    /// Show the selected result cell whole in a read-only value dialog.
+    fn open_value(&self, fx: &mut Fx) {
+        let Some(r) = self.results.get(self.active) else { return };
+        let Some(row) = r.rows.get(self.cur.0) else { return };
+        let Some(name) = r.columns.get(self.cur.1) else { return };
+        let v = row.get(self.cur.1).cloned().flatten();
+        let title = format!("Result · {name} · row {}", self.cur.0 + 1);
+        fx.dialog = Some(Dialog::Value(Box::new(ValueDlg::new(title, None, v.as_deref().unwrap_or(""), v.is_none(), None, false))));
+    }
+
+    /// Scroll the result rows by `d`; the selected cell moves with them and stays in the `rows_vis` shown.
+    fn scroll_rows(&mut self, d: isize, rows_vis: usize) {
         let n = self.results.get(self.active).map_or(0, |r| r.rows.len());
-        self.row_off = (self.row_off as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+        let before = self.row_off as isize;
+        self.row_off = (before + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+        let moved = self.row_off as isize - before;
+        let last = (self.row_off + rows_vis.max(1) - 1).min(n.saturating_sub(1));
+        self.cur.0 = ((self.cur.0 as isize + moved).max(0) as usize).clamp(self.row_off, last.max(self.row_off));
     }
 
     fn scroll_cols(&mut self, d: isize) {
@@ -758,6 +926,7 @@ impl SqlTab {
             self.active = (self.active as isize + d).rem_euclid(n) as usize;
             self.row_off = 0;
             self.col_off = 0;
+            self.cur = (0, 0);
         }
     }
 }
@@ -1108,17 +1277,34 @@ impl Workspace {
         fx.actions.push(Action::RefreshConn { gen: self.gen, epoch: self.safe_epoch, id: self.conn.conn.id.clone() });
     }
 
-    /// Text pasted into the focused field: one line in the cell and filter editors, as typed
-    /// (newlines kept) in the SQL editor, ignored anywhere else.
-    pub fn on_paste(&mut self, text: &str) {
+    /// Store what the value dialog holds into its cell.
+    pub fn apply_value(&mut self, t: &ValueTarget, new: Option<String>, fx: &mut Fx) -> bool {
+        match self.find(t.tab) {
+            Some(Tab::Data(d)) => d.apply_value(t.row, t.col, new, fx),
+            _ => {
+                fx.warn("That table is no longer open");
+                false
+            }
+        }
+    }
+
+    /// Text pasted into the focused field: one line in the cell and filter editors (a paste that
+    /// does not fit the cell editor moves to the value dialog), as typed (newlines kept) in the
+    /// SQL editor, ignored anywhere else.
+    pub fn on_paste(&mut self, text: &str, size: Rect, fx: &mut Fx) {
         if self.focus != Focus::Content {
             return;
         }
+        let grid = data_geo(geo(size, self.left_user).content).grid;
         match self.tabs.get_mut(self.active) {
             Some(Tab::Data(d)) => {
-                if let Some(e) = d.editor.as_mut() {
-                    e.le.paste(text);
-                    e.null = false;
+                if d.editor.is_some() {
+                    if d.paste_overflows(text, grid) {
+                        d.editor_to_value(Some(text.trim_end_matches(['\n', '\r'])), fx);
+                    } else if let Some(e) = d.editor.as_mut() {
+                        e.le.paste(text);
+                        e.null = false;
+                    }
                 } else if let Some(f) = d.filter_edit.as_mut() {
                     f.paste(text);
                 }
@@ -1182,7 +1368,7 @@ impl Workspace {
                 match self.tabs.get_mut(self.active) {
                     Some(Tab::Data(d)) => data_key(d, k, content, &conn, fx),
                     Some(Tab::Sql(s)) => {
-                        if sql_key(s, k) {
+                        if sql_key(s, k, content, fx) {
                             self.focus = Focus::Tables;
                         }
                     }
@@ -1311,7 +1497,7 @@ impl Workspace {
                             } else if horizontal {
                                 s.scroll_cols(d.signum());
                             } else {
-                                s.scroll_rows(d);
+                                s.scroll_rows(d, sg.res_grid.height.saturating_sub(1) as usize);
                             }
                         }
                         None => {}
@@ -1329,12 +1515,8 @@ fn data_key(d: &mut DataTab, k: KeyEvent, content: Rect, conn: &str, fx: &mut Fx
     let g = data_geo(content);
     if d.editor.is_some() {
         match k.code {
-            KeyCode::Enter if k.modifiers.contains(KeyModifiers::ALT) => {
-                if let Some(e) = d.editor.as_mut() {
-                    e.le.ta.insert_newline();
-                    e.null = false;
-                }
-            }
+            // The box is the multi-line editor: the line break goes in at the cursor, there.
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::ALT) => d.editor_to_value(Some("\n"), fx),
             KeyCode::Enter => d.finish_edit(true),
             KeyCode::Esc => d.finish_edit(false),
             KeyCode::Char('n') if ctrl(&k) => {
@@ -1342,6 +1524,7 @@ fn data_key(d: &mut DataTab, k: KeyEvent, content: Rect, conn: &str, fx: &mut Fx
                     e.null = !e.null;
                 }
             }
+            KeyCode::Char('o') if ctrl(&k) => d.editor_to_value(None, fx),
             _ => {
                 if let Some(e) = d.editor.as_mut() {
                     if e.le.key(k) {
@@ -1386,6 +1569,7 @@ fn data_key(d: &mut DataTab, k: KeyEvent, content: Rect, conn: &str, fx: &mut Fx
             d.ensure_visible(g.grid);
         }
         KeyCode::Enter | KeyCode::Char('e') => d.start_edit(fx),
+        KeyCode::Char('v') => d.open_value(fx),
         KeyCode::Char('+') | KeyCode::Insert => {
             d.add_row(fx);
             d.ensure_visible(g.grid);
@@ -1445,6 +1629,11 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
         }
         return;
     }
+    if let Some(r) = d.editor.as_ref().and_then(|ed| editor_rect(d, g.grid, ed)).and_then(|r| editor_split(r).1) {
+        if contains(r, x, y) {
+            return d.editor_to_value(None, fx);
+        }
+    }
     if let Some((r, c)) = d.cell_at(g.grid, x, y) {
         let same = d.cur == (r, c);
         if d.editor.is_some() && !(same && d.editor.as_ref().is_some_and(|e| e.row == r && e.col == c)) {
@@ -1458,7 +1647,7 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
 }
 
 /// Returns true when the key asks to leave the tab for the tables pane.
-fn sql_key(s: &mut SqlTab, k: KeyEvent) -> bool {
+fn sql_key(s: &mut SqlTab, k: KeyEvent, content: Rect, fx: &mut Fx) -> bool {
     match s.focus {
         SqlFocus::Editor => {
             if k.code == KeyCode::Esc {
@@ -1470,12 +1659,13 @@ fn sql_key(s: &mut SqlTab, k: KeyEvent) -> bool {
             }
         }
         SqlFocus::Results => match k.code {
-            KeyCode::Up => s.scroll_rows(-1),
-            KeyCode::Down => s.scroll_rows(1),
-            KeyCode::PageUp => s.scroll_rows(-10),
-            KeyCode::PageDown => s.scroll_rows(10),
-            KeyCode::Left => s.scroll_cols(-1),
-            KeyCode::Right => s.scroll_cols(1),
+            KeyCode::Up => s.move_cur(-1, 0, content),
+            KeyCode::Down => s.move_cur(1, 0, content),
+            KeyCode::PageUp => s.move_cur(-10, 0, content),
+            KeyCode::PageDown => s.move_cur(10, 0, content),
+            KeyCode::Left => s.move_cur(0, -1, content),
+            KeyCode::Right => s.move_cur(0, 1, content),
+            KeyCode::Char('v') => s.open_value(fx),
             KeyCode::Char('[') => s.switch_result(-1),
             KeyCode::Char(']') => s.switch_result(1),
             KeyCode::Esc => s.focus = SqlFocus::Editor,
@@ -1508,5 +1698,8 @@ fn sql_click(s: &mut SqlTab, x: u16, y: u16, content: Rect, conn: &str, fx: &mut
         s.ta.move_cursor(CursorMove::Jump(row as u16, col as u16));
     } else if contains(g.res_grid, x, y) || contains(g.res_head, x, y) {
         s.focus = SqlFocus::Results;
+        if let Some(cell) = s.cell_at(g.res_grid, x, y) {
+            s.cur = cell;
+        }
     }
 }

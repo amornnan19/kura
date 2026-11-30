@@ -183,7 +183,7 @@ impl LineEdit {
     }
 
     pub fn text(&self) -> String {
-        self.ta.lines().first().cloned().unwrap_or_default()
+        self.ta.lines().join("\n")
     }
 
     pub fn is_empty(&self) -> bool {

@@ -9,6 +9,8 @@ use crate::core::CoreError;
 use crate::store::Connection;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui_textarea::{Input, Key, TextArea, WrapMode};
 use std::time::{Duration, Instant};
 
 pub const TAGS: [&str; 5] = ["local", "testing", "development", "staging", "production"];
@@ -71,6 +73,124 @@ pub enum Dialog {
     /// (which the user may have been pressing for something else) does not confirm it.
     Review { conn: String, statements: Vec<String>, yes: String, then: Then, scroll: usize },
     Safe { sel: u8 },
+    /// A whole cell value, wrapped and scrollable; editable unless it came from a SQL result.
+    Value(Box<ValueDlg>),
+}
+
+/// The cell a value dialog writes back to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueTarget {
+    pub tab: u64,
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValueDlg {
+    pub title: String,
+    /// None for a SQL result cell: the dialog only shows it.
+    pub target: Option<ValueTarget>,
+    pub ta: TextArea<'static>,
+    /// The value of the cell when the dialog was opened, to tell whether anything changed.
+    pub orig: Option<String>,
+    /// The value is NULL until something is typed.
+    pub null: bool,
+    pub binary: bool,
+    /// A question shown inside the box: the text stays until it is answered.
+    pub asking: Option<ValueAsk>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ValueAsk {
+    /// Esc was pressed with changes.
+    Discard,
+    /// Ctrl+C was pressed; the number counts every change that quitting would lose.
+    Quit(usize),
+}
+
+impl PartialEq for ValueDlg {
+    fn eq(&self, o: &Self) -> bool {
+        self.title == o.title && self.target == o.target && self.ta.lines() == o.ta.lines() && self.orig == o.orig && self.null == o.null && self.asking == o.asking
+    }
+}
+
+impl ValueDlg {
+    pub fn new(title: String, target: Option<ValueTarget>, text: &str, null: bool, orig: Option<String>, binary: bool) -> Self {
+        let read_only = target.is_none();
+        let lines = if null { vec![String::new()] } else { text.split('\n').map(str::to_string).collect() };
+        let mut ta = TextArea::new(lines);
+        ta.set_wrap_mode(WrapMode::WordOrGlyph);
+        ta.set_hard_tab_indent(true);
+        ta.set_cursor_line_style(Style::default());
+        if null {
+            ta.set_placeholder_text(if read_only { "NULL" } else { "NULL (type to replace)" });
+        }
+        if read_only {
+            ta.set_cursor_style(Style::default());
+        }
+        ValueDlg { title, target, ta, orig, null, binary, asking: None }
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.target.is_none()
+    }
+
+    pub fn text(&self) -> String {
+        self.ta.lines().join("\n")
+    }
+
+    /// What Apply stores: NULL, or the text as it stands.
+    pub fn value(&self) -> Option<String> {
+        if self.null {
+            None
+        } else {
+            Some(self.text())
+        }
+    }
+
+    pub fn changed(&self) -> bool {
+        !self.read_only() && self.value() != self.orig
+    }
+
+    /// (characters, lines) of the text, a line break counting as one character.
+    pub fn counts(&self) -> (usize, usize) {
+        let lines = self.ta.lines();
+        (lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1), lines.len())
+    }
+
+    /// Feed a key to the text. A read-only box takes only the keys that move.
+    pub fn key(&mut self, k: KeyEvent) -> bool {
+        let input = Input::from(k);
+        if matches!(input.key, Key::Null | Key::Esc) {
+            return false;
+        }
+        if self.read_only() && matches!(input.key, Key::Up | Key::Down) {
+            // No cursor to move: the arrows scroll the view by one screen line.
+            self.ta.scroll((if input.key == Key::Up { -1 } else { 1 }, 0));
+            return false;
+        }
+        if self.read_only() && !matches!(input.key, Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Home | Key::End) {
+            return false;
+        }
+        let modified = self.ta.input(input);
+        if modified {
+            self.null = false;
+        }
+        modified
+    }
+
+    /// Pasted text goes in as it is, line breaks included.
+    pub fn paste(&mut self, text: &str) {
+        if self.read_only() || self.asking.is_some() {
+            return;
+        }
+        self.ta.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+        self.null = false;
+    }
+
+    pub fn scroll(&mut self, rows: i16) {
+        self.ta.scroll((rows, 0));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +198,7 @@ pub enum DlgBtn {
     Yes,
     No,
     Ok,
+    Null,
 }
 
 /// Side effects a screen asks for while handling one input.
@@ -528,6 +649,10 @@ pub fn dialog_geo(size: Rect, d: &Dialog) -> DlgGeo {
             let v = review_view(size, conn, statements, yes, *scroll);
             DlgGeo { outer: v.outer, text: Vec::new(), buttons: v.buttons }
         }
+        Dialog::Value(v) => {
+            let g = value_view(size, v);
+            DlgGeo { outer: g.outer, text: Vec::new(), buttons: g.buttons }
+        }
         Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => {
             let w = size.width.saturating_sub(4).clamp(20, 76);
             let text = wrap(lines, w.saturating_sub(4) as usize);
@@ -604,6 +729,36 @@ pub fn review_view(size: Rect, conn: &str, statements: &[String], yes: &str, scr
     }
 }
 
+pub struct ValueView {
+    pub outer: Rect,
+    /// Where the text is drawn.
+    pub text: Rect,
+    pub footer: Rect,
+    pub buttons: Vec<Placed<DlgBtn>>,
+}
+
+/// The value dialog laid out: about 80% x 70% of the screen (at least 30x8 where it fits), the
+/// text on top, a line of counts, then the buttons.
+pub fn value_view(size: Rect, v: &ValueDlg) -> ValueView {
+    let w = (size.width * 4 / 5).max(30).min(size.width);
+    let h = (size.height * 7 / 10).max(8).min(size.height);
+    let outer = centered(size, w, h);
+    let text = Rect::new(outer.x + 2, outer.y + 1, outer.width.saturating_sub(4), outer.height.saturating_sub(4));
+    let footer = Rect::new(text.x, outer.y + outer.height.saturating_sub(3), text.width, 1);
+    let btn_y = outer.y + outer.height.saturating_sub(2);
+    let wide = outer.width >= 38;
+    let items: Vec<(&str, DlgBtn)> = if let Some(ask) = v.asking {
+        vec![(if matches!(ask, ValueAsk::Quit(_)) { "Quit" } else { "Discard" }, DlgBtn::Yes), ("Keep editing", DlgBtn::No)]
+    } else if v.read_only() {
+        vec![(if wide { "Close Esc" } else { "Close" }, DlgBtn::Ok)]
+    } else if wide {
+        vec![("Apply ^S", DlgBtn::Yes), ("NULL ^N", DlgBtn::Null), ("Cancel Esc", DlgBtn::No)]
+    } else {
+        vec![("Apply", DlgBtn::Yes), ("NULL", DlgBtn::Null), ("Cancel", DlgBtn::No)]
+    };
+    ValueView { outer, text, footer, buttons: buttons(outer.x + 2, btn_y, outer.x + outer.width, &items) }
+}
+
 /// Row of a Safe Mode option inside the dialog.
 pub fn safe_option_rect(outer: Rect, level: u8) -> Rect {
     Rect::new(outer.x + 1, outer.y + 2 + level as u16, outer.width.saturating_sub(2), 1)
@@ -615,6 +770,15 @@ pub fn safe_option_rect(outer: Rect, level: u8) -> Rect {
 pub enum Screen {
     Connections,
     Workspace,
+}
+
+/// What a key or click asks of the value dialog.
+enum ValueAct {
+    Apply,
+    Null,
+    Cancel,
+    Discard,
+    Resume,
 }
 
 pub struct App {
@@ -667,7 +831,7 @@ impl App {
                 self.on_key(k, &mut fx);
             }
             Event::Mouse(m) => self.on_mouse(m, now, &mut fx),
-            Event::Paste(text) => self.on_paste(&text),
+            Event::Paste(text) => self.on_paste(&text, &mut fx),
             Event::Resize(w, h) => self.set_size(Rect::new(0, 0, w, h)),
             _ => {}
         }
@@ -676,7 +840,11 @@ impl App {
 
     /// Pasted text goes to the text field that has the focus and nowhere else, as text: it is
     /// never read as keys, so a paste cannot trigger commands.
-    fn on_paste(&mut self, text: &str) {
+    fn on_paste(&mut self, text: &str, fx: &mut Fx) {
+        if let Some(Dialog::Value(v)) = self.dialog.as_mut() {
+            v.paste(text);
+            return;
+        }
         if self.dialog.is_some() || self.help {
             return;
         }
@@ -694,8 +862,9 @@ impl App {
                 self.list.scroll = 0;
             }
             Screen::Workspace => {
+                let size = self.size;
                 if let Some(ws) = self.ws.as_mut() {
-                    ws.on_paste(text);
+                    ws.on_paste(text, size, fx);
                 }
             }
             _ => {}
@@ -725,11 +894,11 @@ impl App {
             self.status = Some(s);
         }
         match fx.dialog {
-            Some(d) if asynchronous && self.dialog.is_some() => {
+            Some(d) if self.dialog.is_some() && (asynchronous || matches!(self.dialog, Some(Dialog::Value(_)))) => {
                 let text = match d {
                     Dialog::Review { .. } => "Changes not sent — answer the open question, then press Ctrl+S (or run) again".to_string(),
                     Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => lines.join(" "),
-                    Dialog::Safe { .. } => String::new(),
+                    Dialog::Safe { .. } | Dialog::Value(_) => String::new(),
                 };
                 self.status = Some((text, true));
             }
@@ -780,6 +949,18 @@ impl App {
             if matches!(&self.dialog, Some(Dialog::Confirm { then: Then::Quit, .. })) {
                 return fx.actions.push(Action::Quit);
             }
+            if let Some(Dialog::Value(v)) = self.dialog.as_mut() {
+                // The box's text is lost on quit too: ask inside it, so cancelling gets it back.
+                if matches!(v.asking, Some(ValueAsk::Quit(_))) {
+                    return fx.actions.push(Action::Quit);
+                }
+                let n = self.ws.as_ref().map_or(0, |w| w.tabs.iter().map(|t| t.pending()).sum::<usize>()) + usize::from(v.changed());
+                if n == 0 {
+                    return fx.actions.push(Action::Quit);
+                }
+                v.asking = Some(ValueAsk::Quit(n));
+                return;
+            }
             return self.quit(fx);
         }
         if self.dialog.is_some() {
@@ -810,6 +991,9 @@ impl App {
     }
 
     fn dialog_key(&mut self, k: KeyEvent, fx: &mut Fx) {
+        if matches!(self.dialog, Some(Dialog::Value(_))) {
+            return self.value_key(k, fx);
+        }
         let Some(d) = self.dialog.clone() else { return };
         match d {
             Dialog::Message { .. } => {
@@ -860,6 +1044,101 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') => self.dialog = None,
                 _ => {}
             },
+            // Handled above, before the dialog is cloned.
+            Dialog::Value(_) => {}
+        }
+    }
+
+    fn take_value(&mut self) -> Option<Box<ValueDlg>> {
+        match self.dialog.take() {
+            Some(Dialog::Value(v)) => Some(v),
+            other => {
+                self.dialog = other;
+                None
+            }
+        }
+    }
+
+    fn value_key(&mut self, k: KeyEvent, fx: &mut Fx) {
+        let Some(mut v) = self.take_value() else { return };
+        let act = if v.asking.is_some() {
+            // Only `y` gives the text up: Enter and Esc are keys the user may still be using to edit.
+            match k.code {
+                KeyCode::Char('y') => Some(ValueAct::Discard),
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n') => Some(ValueAct::Resume),
+                _ => None,
+            }
+        } else {
+            match k.code {
+                KeyCode::Esc => Some(ValueAct::Cancel),
+                KeyCode::Char('s') if ctrl(&k) => Some(ValueAct::Apply),
+                KeyCode::Char('n') if ctrl(&k) => Some(ValueAct::Null),
+                _ => {
+                    v.key(k);
+                    None
+                }
+            }
+        };
+        self.value_act(v, act, fx);
+    }
+
+    fn value_mouse(&mut self, m: MouseEvent, fx: &mut Fx) {
+        let Some(mut v) = self.take_value() else { return };
+        let mut act = None;
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                act = hit(&value_view(self.size, &v).buttons, m.column, m.row).map(|b| match (b, v.asking.is_some()) {
+                    (DlgBtn::Yes, true) => ValueAct::Discard,
+                    (DlgBtn::No, true) => ValueAct::Resume,
+                    (DlgBtn::Yes, false) => ValueAct::Apply,
+                    (DlgBtn::Null, false) => ValueAct::Null,
+                    (DlgBtn::Null, true) => ValueAct::Resume,
+                    (DlgBtn::No, false) => ValueAct::Cancel,
+                    (DlgBtn::Ok, _) => ValueAct::Discard,
+                });
+            }
+            MouseEventKind::ScrollUp => v.scroll(-3),
+            MouseEventKind::ScrollDown => v.scroll(3),
+            _ => {}
+        }
+        self.value_act(v, act, fx);
+    }
+
+    /// Carry out what the user asked of the value dialog, and put it back unless it is done.
+    fn value_act(&mut self, mut v: Box<ValueDlg>, act: Option<ValueAct>, fx: &mut Fx) {
+        let close = match act {
+            Some(ValueAct::Apply) if !v.read_only() => self.apply_value(&v, v.value(), fx),
+            Some(ValueAct::Null) if !v.read_only() => self.apply_value(&v, None, fx),
+            Some(ValueAct::Cancel) => {
+                if v.changed() {
+                    v.asking = Some(ValueAsk::Discard);
+                    false
+                } else {
+                    true
+                }
+            }
+            Some(ValueAct::Discard) => {
+                if matches!(v.asking, Some(ValueAsk::Quit(_))) {
+                    fx.actions.push(Action::Quit);
+                }
+                true
+            }
+            Some(ValueAct::Resume) => {
+                v.asking = None;
+                false
+            }
+            _ => false,
+        };
+        if !close {
+            self.dialog = Some(Dialog::Value(v));
+        }
+    }
+
+    /// Hand the value to the cell it came from, by the path of an inline edit.
+    fn apply_value(&mut self, v: &ValueDlg, new: Option<String>, fx: &mut Fx) -> bool {
+        match (&v.target, self.ws.as_mut()) {
+            (Some(t), Some(ws)) => ws.apply_value(t, new, fx),
+            _ => false,
         }
     }
 
@@ -1033,6 +1312,10 @@ impl App {
         let double = is_down && self.last_click.is_some_and(|(t, cx, cy)| now.duration_since(t) <= DOUBLE_CLICK && cx == x && cy == y);
         if is_down {
             self.last_click = if double { None } else { Some((now, x, y)) };
+        }
+        if matches!(self.dialog, Some(Dialog::Value(_))) {
+            self.value_mouse(m, fx);
+            return;
         }
         if self.dialog.is_some() {
             if is_down {

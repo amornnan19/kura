@@ -34,7 +34,15 @@ Keys (press `?` for the list in the app):
 - Data tab: arrows move, `Enter` edits a cell, `+` adds a row, `-` deletes one, `u` undoes,
   `o` sorts by the column, `f` filters (`column op value`, joined with `&&`), `[` `]` change page,
   `Ctrl+S` commits, `Ctrl+Z` discards. Safe Mode "ask" shows the SQL first; "read only" refuses.
+- Long values: `v` opens the whole value of the cell in a box with word wrap and scrolling
+  (`Enter`, `e` or a double-click do the same when the value is longer than its column or has
+  line breaks). In the box `Ctrl+S` applies the text to the pending edits (it does not commit;
+  press `Ctrl+S` again on the table to do that), `Ctrl+N` sets NULL, `Esc` cancels (it asks when
+  the text changed). From the one-line cell editor `Ctrl+O` or the `[⤢]` marker moves the text
+  into the box (Alt+Enter too, for a new line), and a paste that does not fit the cell or
+  has line breaks moves there on its own.
 - SQL tab: `F5` (or `Ctrl+R`) runs the statement at the cursor (or the selection), `F6` (or `Ctrl+G`) runs everything. Mac function keys are often media keys, so `Ctrl+T` (Safe Mode), `Ctrl+W` (close tab) and `Ctrl+PgUp`/`Ctrl+PgDn` (tabs) do the same as `F4`, `x`, `F7`/`F8`. While a text field (the SQL editor, a cell, the filter line) has the focus, `Ctrl+A/E/W/K/U` edit the text and `?` is a character (use `F1` for help); closing a SQL tab that has text asks first.
+- SQL results: after `Tab` into the results the arrows select a cell (a click does too) and `v` shows its whole value, read-only.
 - Safe Mode "ask" lists the statements first; `y` or clicking Run runs them (Enter does not), `Esc` cancels, arrows and the wheel scroll the list.
 - `Ctrl+C` quits from anywhere (it asks first when edits are pending); the terminal is restored on exit, on errors, on panics and on SIGTERM/SIGHUP. Pasting text (bracketed paste) goes into the focused field only.
 
@@ -46,7 +54,7 @@ without mouse support still work with the keyboard alone.
 
 v1 limits: no structure editing, import/export, backup/restore or sync (use the web UI); one
 colour theme; paging, sorting and filtering ask you to commit or discard pending edits first;
-cells are edited as text and long values are shown cut off.
+cells are edited as text (a binary column's text is stored as its bytes).
 
 ## License
 

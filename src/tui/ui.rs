@@ -267,11 +267,11 @@ fn hints(ws: &Workspace, w: u16) -> String {
         &["Enter open · n SQL tab · ^T Safe Mode · d disconnect · ? help", "Enter open · n SQL · ^T safe · ? help"]
     } else {
         match ws.tab() {
-            Some(Tab::Data(d)) if d.editor.is_some() => &["Enter apply · Esc cancel · Ctrl+N NULL · ^S commit", "Enter apply · Esc cancel"],
+            Some(Tab::Data(d)) if d.editor.is_some() => &["Enter apply · Esc cancel · Ctrl+N NULL · ^O big box · ^S commit", "Enter apply · Esc cancel · ^O big box", "Enter apply · Esc cancel"],
             Some(Tab::Data(d)) if d.filter_edit.is_some() => &["column op value [&& …] · Enter apply · Esc cancel", "Enter apply · Esc cancel"],
             Some(Tab::Data(_)) => &[
-                "Enter edit · + add · - del · u undo · o sort · f filter · [ ] page · ^S commit · ^Z discard · ? help",
-                "Enter edit · o sort · f filter · ^S commit · ? help",
+                "Enter edit · v value · + add · - del · u undo · o sort · f filter · [ ] page · ^S commit · ^Z discard · ? help",
+                "Enter edit · v value · o sort · ^S commit · ? help",
                 "^S commit · ? help",
             ],
             // In the editor `?` is text, so the hint names F1, and Ctrl+W belongs to the editor.
@@ -281,8 +281,8 @@ fn hints(ws: &Workspace, w: u16) -> String {
                 "^R run · F1 help",
             ],
             Some(Tab::Sql(_)) => &[
-                "^R/F5 run · ^G/F6 run all · Tab pane · Esc editor · ^T Safe Mode · ^W close · ? help",
-                "^R run · ^G all · Tab pane · ^T safe · ? help",
+                "v view value · ^R/F5 run · ^G/F6 run all · Tab pane · Esc editor · ^T Safe Mode · ^W close · ? help",
+                "v value · ^R run · ^G all · Tab pane · ^T safe · ? help",
                 "^R run · ? help",
             ],
             None => &["n new SQL tab · ? help"],
@@ -347,20 +347,16 @@ fn draw_data(f: &mut Frame, content: Rect, d: &DataTab, focused: bool) {
             },
         );
         if let Some(ed) = &d.editor {
-            let gutter = d.gutter();
-            if let Some((_, cx, w)) = visible_cols(&d.widths, d.col_off, g.grid.width.saturating_sub(gutter)).into_iter().find(|(i, _, _)| *i == ed.col) {
-                if ed.row >= d.row_off && ed.row < d.row_off + g.grid.height.saturating_sub(1) as usize {
-                    let x = g.grid.x + gutter + cx;
-                    let y = g.grid.y + 1 + (ed.row - d.row_off) as u16;
-                    let right = g.grid.x + g.grid.width;
-                    let ew = w.max(24).min(right.saturating_sub(x));
-                    let r = Rect::new(x, y, ew, 1);
-                    fill(f, r, Style::default().bg(SURFACE1).fg(TEXT));
-                    if ed.null {
-                        put(f, x, y, "NULL (type to replace)", ew as usize, Style::default().fg(OVERLAY).bg(SURFACE1).add_modifier(Modifier::ITALIC));
-                    } else {
-                        render_ta(f, &ed.le.ta, r);
-                    }
+            if let Some(r) = editor_rect(d, g.grid, ed) {
+                let (text, marker) = editor_split(r);
+                fill(f, r, Style::default().bg(SURFACE1).fg(TEXT));
+                if ed.null {
+                    put(f, text.x, text.y, "NULL (type to replace)", text.width as usize, Style::default().fg(OVERLAY).bg(SURFACE1).add_modifier(Modifier::ITALIC));
+                } else {
+                    render_ta(f, &ed.le.ta, text);
+                }
+                if let Some(m) = marker {
+                    put(f, m.x, m.y, "[⤢]", m.width as usize, Style::default().fg(BLUE).bg(SURFACE1));
                 }
             }
         }
@@ -476,7 +472,10 @@ fn draw_sql(f: &mut Frame, content: Rect, s: &SqlTab, focused: bool, driver: &st
                 f,
                 g.res_grid,
                 &Grid { headers: &r.columns, widths: &s.widths[s.active], col_off: s.col_off, row_off: s.row_off, nrows: r.rows.len(), gutter, sort: None, pk: &[] },
-                &|row, c| (r.rows[row].get(c).cloned().flatten(), base()),
+                &|row, c| {
+                    let st = if focused && s.focus == SqlFocus::Results && s.cur == (row, c) { base().bg(BLUE).fg(BASE) } else { base() };
+                    (r.rows[row].get(c).cloned().flatten(), st)
+                },
             );
         }
     } else if !s.ran {
@@ -522,15 +521,47 @@ fn draw_review(f: &mut Frame, app: &App, d: &Dialog) {
     draw_buttons(f, &v.buttons, button());
 }
 
+fn draw_value(f: &mut Frame, app: &App, v: &ValueDlg) {
+    let g = value_view(app.size, v);
+    boxed(f, g.outer, &v.title, if v.read_only() { BLUE } else { YELLOW });
+    fill(f, g.text, Style::default().bg(MANTLE).fg(TEXT));
+    render_ta(f, &v.ta, g.text);
+    let note = if let Some(ask) = v.asking {
+        match ask {
+            ValueAsk::Discard => "Discard your changes to this value?".to_string(),
+            ValueAsk::Quit(n) => format!("Quit and lose the changes to this value ({n} pending change(s) in all)?"),
+        }
+    } else {
+        let (chars, lines) = v.counts();
+        let mut s = if v.null {
+            "NULL".to_string()
+        } else if chars == 0 {
+            "0 chars · empty string".to_string()
+        } else {
+            format!("{chars} chars · {lines} lines")
+        };
+        s.push_str(if v.read_only() { " · read-only" } else { " · editing" });
+        if v.binary {
+            s.push_str(" · binary column — text is stored as its bytes");
+        }
+        s
+    };
+    let style = if v.asking.is_some() { Style::default().fg(YELLOW).bg(MANTLE).add_modifier(Modifier::BOLD) } else { Style::default().fg(SUBTEXT).bg(MANTLE) };
+    put(f, g.footer.x, g.footer.y, &truncate(&note, g.footer.width as usize), g.footer.width as usize, style);
+    draw_buttons(f, &g.buttons, button());
+}
+
 fn draw_dialog(f: &mut Frame, app: &App, d: &Dialog) {
-    if let Dialog::Review { .. } = d {
-        return draw_review(f, app, d);
+    match d {
+        Dialog::Review { .. } => return draw_review(f, app, d),
+        Dialog::Value(v) => return draw_value(f, app, v),
+        _ => {}
     }
     let g = dialog_geo(app.size, d);
     match d {
         Dialog::Message { title, .. } => boxed(f, g.outer, title, RED),
         Dialog::Confirm { title, .. } => boxed(f, g.outer, title, YELLOW),
-        Dialog::Review { .. } => {}
+        Dialog::Review { .. } | Dialog::Value(_) => {}
         Dialog::Safe { .. } => boxed(f, g.outer, "Safe Mode", BLUE),
     }
     let inner = g.outer.width.saturating_sub(4) as usize;
@@ -609,11 +640,15 @@ pub const HELP: &[&str] = &[
     "  Ctrl+W  close tab (outside text fields; asks if a SQL tab has text)    Ctrl+PgUp/PgDn  previous/next tab (same as F7/F8)",
     "Data tab",
     "  arrows move    Enter or e  edit cell (Ctrl+N NULL, Alt+Enter newline)",
+    "  v  view/edit the whole value in a box (Enter does it for long or multi-line values)",
+    "  In the cell editor Ctrl+O (or click [⤢]) moves the text into that box; a long paste does too",
+    "  In the box: Ctrl+S apply (Ctrl+S again on the table commits)  Ctrl+N NULL  Esc cancel",
     "  +  add row    -  delete row    u  undo cell/row    o  sort by column",
     "  f  filter (column op value && …)    [ ]  page    r  reload",
     "  Ctrl+S  commit    Ctrl+Z  discard (asks first)",
     "SQL tab",
     "  F5 or Ctrl+R  run statement at cursor or selection    F6 or Ctrl+G  run all",
+    "  In the results (Tab): arrows select a cell    v  view the whole value (read-only)",
     "  In the editor and other text fields Ctrl+A/E/W/K/U edit the text",
     "  Safe Mode review: y or click Run runs it, Esc cancels, arrows scroll",
     "  Tab  editor / results / tables    Esc  leave the editor",

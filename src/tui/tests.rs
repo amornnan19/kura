@@ -1387,7 +1387,7 @@ fn quit_with_pending_edits_asks_first() {
 
 #[test]
 fn paste_goes_into_the_focused_field_as_text() {
-    // one-line cell editor: line breaks become spaces, and nothing in it runs as a command
+    // cell editor: a multi-line paste moves to the value box with its line breaks, and nothing in it runs as a command
     let mut app = workspace(100, 30, 0);
     app.handle(key(KeyCode::Right));
     app.handle(key(KeyCode::Enter));
@@ -1396,9 +1396,10 @@ fn paste_goes_into_the_focused_field_as_text() {
     }
     let a = app.handle(Event::Paste("d\ns\nx\r\n?\n".into()));
     assert!(a.is_empty());
-    assert!(app.dialog.is_none() && !app.help && app.screen == Screen::Workspace);
-    app.handle(key(KeyCode::Enter));
-    assert_eq!(data(&app).edits.get(&(0, 1)), Some(&Some("d s x  ?".to_string())));
+    assert!(!app.help && app.screen == Screen::Workspace);
+    assert_eq!(value_dlg(&app).text(), "d\ns\nx\n?");
+    app.handle(ctrl('s'));
+    assert_eq!(data(&app).edits.get(&(0, 1)), Some(&Some("d\ns\nx\n?".to_string())));
     // outside any field it is ignored: `d` would have disconnected
     let mut app = workspace(100, 30, 0);
     app.handle(Event::Paste("d\n".into()));
@@ -1691,4 +1692,636 @@ fn the_sql_hint_names_f1_while_typing() {
     assert!(last(&app).contains("F1 help") && !last(&app).contains("? help"), "{}", last(&app));
     app.handle(key(KeyCode::Tab));
     assert!(last(&app).contains("? help"), "{}", last(&app));
+}
+
+// ---------------------------------------------------------------- the value dialog
+
+fn lorem(bytes: usize) -> String {
+    let words = ["lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit", "sed", "do"];
+    let mut s = String::new();
+    let mut i = 0;
+    while s.len() < bytes {
+        s.push_str(words[i % words.len()]);
+        s.push_str(&i.to_string());
+        s.push(' ');
+        i += 1;
+    }
+    s.truncate(bytes);
+    s
+}
+
+const THAI: &str = "สวัสดีครับ นี่คือค่าที่ยาวมาก\nบรรทัดที่สอง มีภาษาไทยและตัวเลข 12345\n\nบรรทัดที่สี่";
+
+fn long_page() -> Page {
+    serde_json::from_value(json!({
+        "columns": [ { "name": "id", "data_type": "integer", "primary_key": true }, { "name": "body", "data_type": "text" }, { "name": "data", "data_type": "bytea" } ],
+        "rows": [ ["1", lorem(6000), "tiny"], ["2", THAI, null], ["3", "short", "x"], ["4", "a\nb", "y"] ],
+        "total": 4, "page": 0, "page_size": 300, "sql": "SELECT * FROM notes LIMIT 300 OFFSET 0"
+    }))
+    .unwrap()
+}
+
+/// The first data tab of a workspace, loaded with `long_page`, cursor on the `body` column.
+fn long_workspace(w: u16, h: u16, safe: u8) -> App {
+    let mut app = new_app(w, h);
+    app.on_msg(Msg::Opened(Ok(opened(safe))));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(page_msg(&app, 1, long_page()));
+    app.handle(key(KeyCode::Right));
+    app
+}
+
+fn value_dlg(app: &App) -> &ValueDlg {
+    match &app.dialog {
+        Some(Dialog::Value(v)) => v,
+        d => panic!("no value dialog: {d:?}"),
+    }
+}
+
+fn row_down(app: &mut App, n: usize) {
+    for _ in 0..n {
+        app.handle(key(KeyCode::Down));
+    }
+}
+
+#[test]
+fn v_opens_the_whole_value_in_a_dialog() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    let v = value_dlg(&app);
+    assert_eq!(v.text(), lorem(6000));
+    assert_eq!(v.title, "customers.body · row 1");
+    assert!(!v.read_only() && !v.binary);
+    let s = screen(&app);
+    assert!(s.contains("6000 chars · 1 lines · editing") && s.contains("[Apply ^S]") && s.contains("[NULL ^N]") && s.contains("[Cancel Esc]"), "{s}");
+    // a NULL cell opens as NULL, and typing replaces it
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Right));
+    app.handle(ch('v'));
+    let v = value_dlg(&app);
+    assert!(v.null && v.binary && v.text().is_empty());
+    assert!(screen(&app).contains("binary column"), "{}", screen(&app));
+    app.handle(ch('Z'));
+    assert!(!value_dlg(&app).null && value_dlg(&app).value() == Some("Z".into()));
+}
+
+#[test]
+fn enter_opens_the_dialog_for_long_or_multi_line_values_and_the_editor_for_short_ones() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(value_dlg(&app).text(), lorem(6000));
+    assert!(data(&app).editor.is_none());
+    app.handle(key(KeyCode::Esc));
+    // a multi-line value that is short
+    app.handle(key(KeyCode::Down));
+    app.handle(ch('e'));
+    assert_eq!(value_dlg(&app).text(), THAI);
+    app.handle(key(KeyCode::Esc));
+    // a short value keeps the one-line editor
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    assert!(app.dialog.is_none() && data(&app).editor.is_some());
+    app.handle(key(KeyCode::Esc));
+    // a line break alone is enough, however short the value
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(value_dlg(&app).text(), "a\nb");
+    assert!(screen(&app).contains("3 chars · 2 lines"), "{}", screen(&app));
+}
+
+#[test]
+fn double_click_on_a_long_value_opens_the_dialog() {
+    let mut app = long_workspace(100, 30, 0);
+    let (x, y) = cell_pos(&app, 0, 1);
+    let t0 = Instant::now();
+    app.handle_at(down(x, y), t0);
+    app.handle_at(down(x, y), t0 + Duration::from_millis(100));
+    assert_eq!(value_dlg(&app).text(), lorem(6000));
+    assert!(data(&app).editor.is_none());
+}
+
+#[test]
+fn ctrl_o_moves_the_typed_text_into_the_dialog() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('!'));
+    app.handle(key(KeyCode::Left));
+    assert!(data(&app).editor.is_some());
+    app.handle(ctrl('o'));
+    assert!(data(&app).editor.is_none());
+    let v = value_dlg(&app);
+    assert_eq!(v.text(), "short!");
+    // the cursor stayed where it was
+    assert_eq!(v.ta.cursor().1, 5);
+}
+
+#[test]
+fn the_marker_in_the_editor_opens_the_dialog() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    assert!(screen(&app).contains("[⤢]"), "{}", screen(&app));
+    let g = data_geo(geo_of(&app).content);
+    let d = data(&app);
+    let r = editor_rect(d, g.grid, d.editor.as_ref().unwrap()).unwrap();
+    let m = editor_split(r).1.unwrap();
+    app.handle(down(m.x + 1, m.y));
+    assert_eq!(value_dlg(&app).text(), "short");
+}
+
+#[test]
+fn a_long_paste_switches_to_the_dialog_and_a_short_one_stays_inline() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    app.handle(Event::Paste(" ok".into()));
+    assert!(app.dialog.is_none());
+    assert_eq!(data(&app).editor.as_ref().unwrap().le.text(), "short ok");
+    let long = lorem(500);
+    app.handle(Event::Paste(long.clone()));
+    assert!(data(&app).editor.is_none());
+    assert_eq!(value_dlg(&app).text(), format!("short ok{long}"));
+    // a paste into the box keeps its line breaks
+    app.handle(Event::Paste("\nend".into()));
+    assert!(value_dlg(&app).text().ends_with(&format!("{long}\nend")));
+}
+
+#[test]
+fn ctrl_s_in_the_dialog_applies_without_committing() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ctrl('s'));
+    // nothing changed: no pending edit
+    assert!(app.dialog.is_none() && data(&app).pending() == 0);
+    app.handle(ch('v'));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ch('Z'));
+    let a = app.handle(ctrl('s'));
+    assert!(a.is_empty(), "{a:?}");
+    assert!(app.dialog.is_none());
+    assert_eq!(data(&app).pending(), 1);
+    assert_eq!(data(&app).edits.get(&(0, 1)), Some(&Some(format!("\nZ{}", lorem(6000)))));
+    assert!(app.status.as_ref().is_some_and(|(m, err)| m.contains("Applied") && m.contains("commit") && !err), "{:?}", app.status);
+    // the next Ctrl+S on the table is the commit
+    assert!(matches!(app.handle(ctrl('s')).as_slice(), [Action::Commit { .. }]));
+}
+
+#[test]
+fn the_dialog_apply_goes_through_safe_mode_like_an_inline_edit() {
+    let mut app = long_workspace(100, 30, 1);
+    app.handle(ch('v'));
+    app.handle(ch('Q'));
+    app.handle(ctrl('s'));
+    let a = app.handle(ctrl('s'));
+    let Some(Action::Commit { changes, confirmed: false, .. }) = a.first() else { panic!("{a:?}") };
+    assert!(matches!(&changes[0], ChangeSpec::Update { set, .. } if set[0].0 == "body" && set[0].1.as_deref().is_some_and(|t| t.starts_with('Q'))));
+    app.on_msg(commit_msg(&app, Err(confirm_err(&["UPDATE notes SET body = '…'"]))));
+    assert!(matches!(app.dialog, Some(Dialog::Review { .. })));
+}
+
+#[test]
+fn ctrl_n_in_the_dialog_sets_null() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ctrl('n'));
+    assert!(app.dialog.is_none());
+    assert_eq!(data(&app).edits.get(&(0, 1)), Some(&None));
+    assert!(screen(&app).contains("NULL"));
+}
+
+#[test]
+fn escape_in_the_dialog_asks_only_when_something_changed() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none());
+    app.handle(ch('v'));
+    app.handle(ch('x'));
+    app.handle(key(KeyCode::Esc));
+    assert!(value_dlg(&app).asking.is_some());
+    let s = screen(&app);
+    assert!(s.contains("Discard your changes to this value?") && s.contains("[Discard]") && s.contains("[Keep editing]"), "{s}");
+    // "no" keeps the text where it was
+    app.handle(ch('n'));
+    assert!(value_dlg(&app).asking.is_none());
+    assert!(value_dlg(&app).text().starts_with('x'));
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('y'));
+    assert!(app.dialog.is_none());
+    assert_eq!(data(&app).pending(), 0);
+}
+
+#[test]
+fn the_dialog_buttons_can_be_clicked() {
+    let mut app = long_workspace(100, 30, 0);
+    let click = |app: &mut App, id: DlgBtn| {
+        let d = app.dialog.clone().unwrap();
+        let b = dialog_geo(app.size, &d).buttons.into_iter().find(|b| b.id == id).unwrap().rect;
+        app.handle(down(b.x + 1, b.y));
+    };
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    click(&mut app, DlgBtn::Yes);
+    assert_eq!(data(&app).pending(), 1);
+    app.handle(ch('v'));
+    click(&mut app, DlgBtn::Null);
+    assert_eq!(data(&app).edits.get(&(0, 1)), Some(&None));
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    click(&mut app, DlgBtn::No);
+    click(&mut app, DlgBtn::Yes);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn the_dialog_is_refused_while_the_tab_is_busy() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Char('r')));
+    assert!(data(&app).loading);
+    app.handle(ch('v'));
+    assert!(app.dialog.is_none());
+    assert!(app.status.as_ref().is_some_and(|(m, e)| m == BUSY && *e), "{:?}", app.status);
+    // a load that starts while the box is open refuses the apply and keeps the text
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    let id = tid(&app);
+    app.dialog = None;
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    if let Some(Tab::Data(d)) = app.ws.as_mut().unwrap().tabs.iter_mut().find(|t| t.id() == id) {
+        d.loading = true;
+    }
+    app.handle(ctrl('s'));
+    assert!(value_dlg(&app).text().starts_with('Z'));
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m == BUSY), "{:?}", app.status);
+    assert_eq!(data(&app).pending(), 0);
+}
+
+#[test]
+fn a_row_marked_for_deletion_does_not_open_the_dialog() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('-'));
+    app.handle(ch('v'));
+    assert!(app.dialog.is_none());
+    assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("marked for deletion")), "{:?}", app.status);
+}
+
+fn sql_results_app() -> App {
+    sql_results_app_sized(100, 30)
+}
+
+fn sql_results_app_sized(w: u16, h: u16) -> App {
+    let mut app = sql_workspace(w, h, 0);
+    type_text(&mut app, "SELECT 1");
+    app.handle(key(KeyCode::F(6)));
+    let out: QueryOutcome = serde_json::from_value(json!({
+        "results": [ { "columns": ["n", "text"], "rows": [["1", lorem(300)], ["2", null]], "affected": 0, "truncated": false } ],
+        "ms": 4
+    }))
+    .unwrap();
+    app.on_msg(query_msg(&app, Ok(out)));
+    app
+}
+
+#[test]
+fn v_on_a_sql_result_cell_is_read_only() {
+    let mut app = sql_results_app();
+    // in the editor `v` is a letter
+    app.handle(ch('v'));
+    assert!(app.dialog.is_none() && sql_tab(&app).text().ends_with("v"));
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Right));
+    app.handle(ch('v'));
+    let v = value_dlg(&app);
+    assert!(v.read_only());
+    assert_eq!(v.text(), lorem(300));
+    assert_eq!(v.title, "Result · text · row 1");
+    let s = screen(&app);
+    assert!(s.contains("300 chars · 1 lines · read-only") && s.contains("[Close Esc]") && !s.contains("[Apply"), "{s}");
+    // typing, pasting and Ctrl+S change nothing
+    app.handle(ch('x'));
+    app.handle(key(KeyCode::Enter));
+    app.handle(Event::Paste("zzz".into()));
+    app.handle(ctrl('s'));
+    app.handle(ctrl('n'));
+    assert_eq!(value_dlg(&app).text(), lorem(300));
+    assert!(!value_dlg(&app).changed());
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none());
+    // a NULL cell, and the Close button
+    app.handle(key(KeyCode::Down));
+    app.handle(ch('v'));
+    assert!(value_dlg(&app).null);
+    let b = dialog_geo(app.size, app.dialog.as_ref().unwrap()).buttons[0].rect;
+    app.handle(down(b.x + 1, b.y));
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn clicking_a_result_cell_selects_it() {
+    let mut app = sql_results_app();
+    app.handle(key(KeyCode::Tab));
+    let g = sql_geo(geo_of(&app).content);
+    app.handle(down(g.res_grid.x + 8, g.res_grid.y + 2));
+    assert_eq!(sql_tab(&app).cur, (1, 1));
+    app.handle(ch('v'));
+    assert!(value_dlg(&app).null);
+}
+
+#[test]
+fn the_dialog_wraps_scrolls_and_stays_drawn_at_every_size() {
+    for (w, h) in [(120, 40), (60, 20), (40, 12)] {
+        for (label, down_rows) in [("lorem", 0), ("thai", 1)] {
+            let mut app = long_workspace(w, h, 0);
+            row_down(&mut app, down_rows);
+            app.handle(ch('v'));
+            let rows = render(&app);
+            let s = rows.join("\n");
+            let g = value_view(app.size, value_dlg(&app));
+            assert!(g.outer.width >= 30.min(w) && g.outer.height >= 8.min(h), "{label} {w}x{h}");
+            assert!(s.contains("[Apply") && s.contains("[Cancel"), "{label} {w}x{h}\n{s}");
+            assert!(s.contains("chars") && s.contains("lines"), "{label} {w}x{h}\n{s}");
+            // the text is wrapped: it shows on more than one row of the box
+            let inside: Vec<&String> = rows.iter().skip(g.text.y as usize).take(g.text.height as usize).collect();
+            if label == "lorem" {
+                assert!(inside.iter().all(|r| r.contains("lorem") || r.contains("ipsum") || r.contains("dolor") || r.contains("sit") || r.contains("amet") || r.contains("elit")), "{label} {w}x{h}\n{s}");
+            } else {
+                assert!(s.contains("สวัสดีครับ") && s.contains("บรรทัดที่สอง"), "{label} {w}x{h}\n{s}");
+            }
+            // scrolling to the end shows the tail and does not panic
+            for _ in 0..3 {
+                app.handle(key(KeyCode::PageDown));
+                render(&app);
+            }
+            app.handle(Event::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: g.text.x, row: g.text.y, modifiers: KeyModifiers::NONE }));
+            let end = screen(&app);
+            if label == "lorem" {
+                assert_ne!(end, s, "{w}x{h}: it scrolled");
+            }
+        }
+    }
+}
+
+#[test]
+fn page_down_scrolls_the_long_value_to_the_middle() {
+    let mut app = long_workspace(120, 40, 0);
+    app.handle(ch('v'));
+    render(&app);
+    let before = value_dlg(&app).ta.scroll_offset().0;
+    for _ in 0..4 {
+        app.handle(key(KeyCode::PageDown));
+        render(&app);
+    }
+    let after = value_dlg(&app).ta.scroll_offset().0;
+    assert!(after > before + 20, "{before} -> {after}");
+    // an edit there lands in the middle of the value
+    app.handle(ch('#'));
+    let text = value_dlg(&app).text();
+    assert_eq!(text.len(), 6001);
+    assert_eq!(text.matches('#').count(), 1);
+    assert!(text.find('#').unwrap() > 1000);
+}
+
+#[test]
+fn the_dialog_is_listed_in_the_help_and_the_hints() {
+    let mut app = long_workspace(100, 40, 0);
+    assert!(screen(&app).lines().last().unwrap().contains("v value"));
+    app.handle(ch('?'));
+    let s = screen(&app);
+    assert!(s.contains("view/edit the whole value") && s.contains("Ctrl+O"), "{s}");
+}
+
+#[test]
+fn the_wheel_scrolls_the_dialog_text() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    render(&app);
+    let g = value_view(app.size, value_dlg(&app));
+    let wheel = |app: &mut App, kind| app.handle(Event::Mouse(MouseEvent { kind, column: g.text.x, row: g.text.y, modifiers: KeyModifiers::NONE }));
+    wheel(&mut app, MouseEventKind::ScrollDown);
+    wheel(&mut app, MouseEventKind::ScrollDown);
+    render(&app);
+    let down = value_dlg(&app).ta.scroll_offset().0;
+    assert!(down >= 3, "{down}");
+    wheel(&mut app, MouseEventKind::ScrollUp);
+    render(&app);
+    assert!(value_dlg(&app).ta.scroll_offset().0 < down);
+}
+
+#[test]
+fn applying_to_a_row_that_became_deleted_is_refused_and_keeps_the_text() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    let id = tid(&app);
+    if let Some(Tab::Data(d)) = app.ws.as_mut().unwrap().tabs.iter_mut().find(|t| t.id() == id) {
+        d.deleted.insert(0);
+    }
+    app.handle(ctrl('s'));
+    assert!(value_dlg(&app).text().starts_with('Z'));
+    assert!(app.status.as_ref().is_some_and(|(_, err)| *err), "{:?}", app.status);
+    assert!(data(&app).edits.is_empty());
+}
+
+#[test]
+fn ctrl_c_with_a_changed_box_asks_inside_it_and_cancelling_keeps_the_text() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    let a = app.handle(ctrl('c'));
+    assert!(a.is_empty(), "{a:?}");
+    let v = value_dlg(&app);
+    assert_eq!(v.asking, Some(ValueAsk::Quit(1)));
+    assert!(v.text().starts_with('Z'));
+    let s = screen(&app);
+    assert!(s.contains("Quit and lose the changes to this value") && s.contains("[Quit]") && s.contains("[Keep editing]"), "{s}");
+    // cancelling returns to the text
+    app.handle(key(KeyCode::Esc));
+    assert_eq!(value_dlg(&app).asking, None);
+    assert!(value_dlg(&app).text().starts_with('Z'));
+    // pending edits elsewhere count too
+    app.handle(ctrl('s'));
+    app.handle(ch('v'));
+    app.handle(ch('Y'));
+    app.handle(ctrl('c'));
+    assert_eq!(value_dlg(&app).asking, Some(ValueAsk::Quit(2)));
+    // the second Ctrl+C, or y, quits
+    assert!(matches!(app.handle(ctrl('c')).as_slice(), [Action::Quit]));
+    app.handle(key(KeyCode::Esc));
+    app.handle(ctrl('c'));
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Quit]));
+    // an unchanged box with nothing pending quits at once
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    assert!(matches!(app.handle(ctrl('c')).as_slice(), [Action::Quit]));
+}
+
+#[test]
+fn a_task_answer_never_replaces_an_open_box() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ch('Z'));
+    let tab = tid(&app);
+    // an answer from a task (here a failed commit) is dropped like any other
+    app.on_msg(Msg::Committed { gen: ws(&app).gen, tab, seq: 0, res: Err(err("boom")) });
+    assert!(value_dlg(&app).text().starts_with('Z'));
+}
+
+#[test]
+fn alt_enter_in_the_cell_editor_moves_both_lines_into_the_box() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    app.handle(key(KeyCode::Left));
+    app.handle(key(KeyCode::Left));
+    app.handle(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    assert!(data(&app).editor.is_none());
+    let v = value_dlg(&app);
+    assert_eq!(v.text(), "sho\nrt");
+    // the cursor is on the new line, before "rt"
+    assert_eq!((v.ta.cursor().0, v.ta.cursor().1), (1, 0));
+    // typing goes in there, and the whole text is applied
+    app.handle(ch('!'));
+    app.handle(ctrl('s'));
+    assert_eq!(data(&app).edits.get(&(2, 1)), Some(&Some("sho\n!rt".to_string())));
+}
+
+#[test]
+fn a_multi_line_editor_text_is_carried_whole_with_its_cursor_row_by_ctrl_o() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    let id = tid(&app);
+    if let Some(Tab::Data(d)) = app.ws.as_mut().unwrap().tabs.iter_mut().find(|t| t.id() == id) {
+        let e = d.editor.as_mut().unwrap();
+        e.le.ta.insert_newline();
+        e.le.ta.insert_str("two");
+    }
+    app.handle(ctrl('o'));
+    let v = value_dlg(&app);
+    assert_eq!(v.text(), "short\ntwo");
+    assert_eq!((v.ta.cursor().0, v.ta.cursor().1), (1, 3));
+}
+
+#[test]
+fn an_empty_string_is_not_shown_as_null() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('r'));
+    app.on_msg(page_msg(&app, data(&app).seq, serde_json::from_value(json!({
+        "columns": [ { "name": "id", "data_type": "integer", "primary_key": true }, { "name": "body", "data_type": "text" } ],
+        "rows": [ ["1", ""], ["2", null] ], "total": 2, "page": 0, "page_size": 300, "sql": "SELECT"
+    })).unwrap()));
+    app.handle(ch('v'));
+    let v = value_dlg(&app);
+    assert!(!v.null && v.text().is_empty());
+    let s = screen(&app);
+    assert!(s.contains("0 chars · empty string") && !s.contains("NULL (type to replace)"), "{s}");
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Down));
+    app.handle(ch('v'));
+    let s = screen(&app);
+    assert!(value_dlg(&app).null && s.contains("NULL (type to replace)"), "{s}");
+}
+
+#[test]
+fn a_short_multi_line_paste_into_the_cell_editor_opens_the_box() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    app.handle(key(KeyCode::Home));
+    app.handle(Event::Paste("a\nb".into()));
+    assert!(data(&app).editor.is_none());
+    assert_eq!(value_dlg(&app).text(), "a\nbshort");
+    assert_eq!(value_dlg(&app).ta.lines().len(), 2);
+    // one-line fields keep flattening
+    let mut app = new_app(100, 30);
+    app.handle(ch('/'));
+    app.handle(Event::Paste("x\ny".into()));
+    assert_eq!(app.list.search.text(), "x y");
+}
+
+#[test]
+fn only_y_or_the_discard_button_gives_up_the_text() {
+    let mut app = long_workspace(100, 30, 0);
+    app.handle(ch('v'));
+    app.handle(ch('x'));
+    app.handle(key(KeyCode::Esc));
+    assert!(value_dlg(&app).asking.is_some());
+    // a paste is ignored while the question is shown
+    app.handle(Event::Paste("zzz".into()));
+    assert!(value_dlg(&app).text().starts_with('x') && !value_dlg(&app).text().contains("zzz"));
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(value_dlg(&app).asking, None);
+    assert!(value_dlg(&app).text().starts_with('x'));
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Esc));
+    assert_eq!(value_dlg(&app).asking, None);
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('n'));
+    assert!(value_dlg(&app).text().starts_with('x'));
+    app.handle(key(KeyCode::Esc));
+    app.handle(ch('y'));
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn wheel_scrolling_the_sql_results_takes_the_selection_along() {
+    let mut app = sql_workspace(100, 30, 0);
+    type_text(&mut app, "SELECT 1");
+    app.handle(key(KeyCode::F(6)));
+    let rows: Vec<serde_json::Value> = (0..60).map(|i| json!([i.to_string(), format!("row {i}")])).collect();
+    let out: QueryOutcome = serde_json::from_value(json!({ "results": [ { "columns": ["n", "t"], "rows": rows, "affected": 0, "truncated": false } ], "ms": 1 })).unwrap();
+    app.on_msg(query_msg(&app, Ok(out)));
+    app.handle(key(KeyCode::Tab));
+    let g = sql_geo(geo_of(&app).content);
+    let vis = g.res_grid.height.saturating_sub(1) as usize;
+    for _ in 0..3 {
+        app.handle(mouse(MouseEventKind::ScrollDown, g.res_grid.x + 3, g.res_grid.y + 2));
+    }
+    let s = sql_tab(&app);
+    assert_eq!(s.row_off, 9);
+    assert!((s.row_off..s.row_off + vis).contains(&s.cur.0), "{:?} off {}", s.cur, s.row_off);
+    let shown = s.cur.0;
+    app.handle(ch('v'));
+    assert_eq!(value_dlg(&app).text(), shown.to_string());
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Down));
+    assert_eq!(sql_tab(&app).cur.0, shown + 1);
+    // and back up
+    for _ in 0..6 {
+        app.handle(mouse(MouseEventKind::ScrollUp, g.res_grid.x + 3, g.res_grid.y + 2));
+    }
+    let s = sql_tab(&app);
+    assert_eq!(s.row_off, 0);
+    assert!(s.cur.0 < vis, "{:?}", s.cur);
+}
+
+#[test]
+fn up_and_down_scroll_a_read_only_box_by_one_line() {
+    let mut app = sql_results_app_sized(40, 12);
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Right));
+    app.handle(ch('v'));
+    render(&app);
+    assert_eq!(value_dlg(&app).ta.scroll_offset().0, 0);
+    // a 300 character value wraps to several lines in the box
+    app.handle(key(KeyCode::Down));
+    render(&app);
+    assert_eq!(value_dlg(&app).ta.scroll_offset().0, 1);
+    app.handle(key(KeyCode::Down));
+    render(&app);
+    assert_eq!(value_dlg(&app).ta.scroll_offset().0, 2);
+    app.handle(key(KeyCode::Up));
+    render(&app);
+    assert_eq!(value_dlg(&app).ta.scroll_offset().0, 1);
+    assert_eq!(value_dlg(&app).text(), lorem(300));
 }
