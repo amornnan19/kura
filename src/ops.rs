@@ -110,7 +110,7 @@ pub fn is_write(sql: &str) -> bool {
 fn statement_writes(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
-    let has = |k: &str| words.iter().any(|w| *w == k);
+    let has = |k: &str| words.contains(&k);
     match words.first().copied().unwrap_or("") {
         "select" => has("into"),
         "explain" => has("analyze") || has("analyse"),

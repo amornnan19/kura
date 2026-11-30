@@ -411,7 +411,7 @@ pub fn hex_select_expr(d: Dialect, col: &str) -> String {
 /// A binary literal for hex text produced by the database. Anything that is not an
 /// even-length run of hex digits is refused rather than interpolated.
 pub fn blob_literal(d: Dialect, hex: &str) -> anyhow::Result<String> {
-    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !hex.len().is_multiple_of(2) ||!hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("A binary value was not valid hex, so the copy was stopped");
     }
     Ok(match d {
