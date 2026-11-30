@@ -2,6 +2,7 @@
 //! input handlers use too, so what is drawn is what a click hits.
 
 use super::app::*;
+use super::filedlg::{FileDlg, Item, Tone};
 use super::widgets::*;
 use super::workspace::*;
 use ratatui::layout::Rect;
@@ -205,7 +206,12 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
     // left pane
     let focus_tables = ws.focus == Focus::Tables;
     let head_style = Style::default().fg(if focus_tables { BLUE } else { SUBTEXT }).bg(BASE).add_modifier(Modifier::BOLD);
-    put(f, 1, g.left.y, &format!("Tables ({})", ws.tables.len()), g.left.width.saturating_sub(1) as usize, head_style);
+    let import = import_button(g.left);
+    let head_room = import.as_ref().map_or(g.left.width.saturating_sub(1), |b| b.rect.x.saturating_sub(2)) as usize;
+    put(f, 1, g.left.y, &format!("Tables ({})", ws.tables.len()), head_room, head_style);
+    if let Some(b) = &import {
+        put(f, b.rect.x, b.rect.y, &b.text, b.rect.width as usize, button());
+    }
     for (i, t) in ws.tables.iter().skip(ws.tscroll).take(g.left.height.saturating_sub(1) as usize).enumerate() {
         let y = g.left.y + 1 + i as u16;
         let idx = ws.tscroll + i;
@@ -253,10 +259,11 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
 
     // status line
     fill(f, g.status, Style::default().bg(MANTLE));
-    let (text, style) = match &app.status {
-        Some((m, true)) => (m.clone(), Style::default().fg(RED).bg(MANTLE)),
-        Some((m, false)) => (m.clone(), Style::default().fg(YELLOW).bg(MANTLE)),
-        None => (hints(ws, size.width), Style::default().fg(SUBTEXT).bg(MANTLE)),
+    let (text, style) = match (&app.status, &ws.job) {
+        (Some((m, true)), _) => (m.clone(), Style::default().fg(RED).bg(MANTLE)),
+        (Some((m, false)), _) => (m.clone(), Style::default().fg(YELLOW).bg(MANTLE)),
+        (None, Some(job)) => (job.clone(), Style::default().fg(YELLOW).bg(MANTLE)),
+        (None, None) => (hints(ws, size.width), Style::default().fg(SUBTEXT).bg(MANTLE)),
     };
     put(f, 1, g.status.y, &one_line(&text), size.width.saturating_sub(2) as usize, style);
 }
@@ -264,13 +271,17 @@ fn draw_workspace(f: &mut Frame, app: &App, ws: &Workspace) {
 /// The key hints for the focus, the longest wording that fits `w` columns.
 fn hints(ws: &Workspace, w: u16) -> String {
     let options: &[&str] = if ws.focus == Focus::Tables {
-        &["Enter open · n SQL tab · ^T Safe Mode · d disconnect · ? help", "Enter open · n SQL · ^T safe · ? help"]
+        &[
+            "Enter open · n SQL tab · ^T Safe Mode · d disconnect · ^O import · ^B backup · ^L restore · ? help",
+            "Enter open · n SQL tab · ^T Safe Mode · d disconnect · ? help",
+            "Enter open · n SQL · ^T safe · ? help",
+        ]
     } else {
         match ws.tab() {
             Some(Tab::Data(d)) if d.editor.is_some() => &["Enter apply · Esc cancel · Ctrl+N NULL · ^O big box · ^S commit", "Enter apply · Esc cancel · ^O big box", "Enter apply · Esc cancel"],
             Some(Tab::Data(d)) if d.filter_edit.is_some() => &["column op value [&& …] · Enter apply · Esc cancel", "Enter apply · Esc cancel"],
             Some(Tab::Data(_)) => &[
-                "Enter edit · v value · + add · - del · u undo · o sort · f filter · [ ] page · ^S commit · ^Z discard · ? help",
+                "Enter edit · v value · + add · - del · u undo · o sort · f filter · [ ] page · ^S commit · ^Z discard · ^X export · ? help",
                 "Enter edit · v value · o sort · ^S commit · ? help",
                 "^S commit · ? help",
             ],
@@ -430,7 +441,9 @@ fn draw_sql(f: &mut Frame, content: Rect, s: &SqlTab, focused: bool, driver: &st
     let g = sql_geo(content);
     let (run, nav) = sql_buttons(&g, s.results.len());
     fill(f, g.toolbar, Style::default().bg(BASE));
-    draw_buttons(f, &run, Style::default().fg(BASE).bg(GREEN).add_modifier(Modifier::BOLD));
+    let (go, other): (Vec<_>, Vec<_>) = run.into_iter().partition(|p| p.id != SBtn::Export);
+    draw_buttons(f, &go, Style::default().fg(BASE).bg(GREEN).add_modifier(Modifier::BOLD));
+    draw_buttons(f, &other, button());
     let right = if s.running { "running…".to_string() } else { driver.to_string() };
     let rw = width(&right) as u16;
     put(f, (g.toolbar.x + g.toolbar.width).saturating_sub(rw + 1), g.toolbar.y, &right, rw as usize, Style::default().fg(if s.running { YELLOW } else { OVERLAY }).bg(BASE));
@@ -503,8 +516,8 @@ fn boxed(f: &mut Frame, r: Rect, title: &str, border: Color) {
 }
 
 fn draw_review(f: &mut Frame, app: &App, d: &Dialog) {
-    let Dialog::Review { conn, statements, yes, scroll, .. } = d else { return };
-    let v = review_view(app.size, conn, statements, yes, *scroll);
+    let Dialog::Review { conn, statements, yes, scroll, head, .. } = d else { return };
+    let v = review_view(app.size, conn, statements, yes, *scroll, head.as_deref());
     boxed(f, v.outer, "Safe Mode: confirm", YELLOW);
     let inner = v.outer.width.saturating_sub(4) as usize;
     let x = v.outer.x + 2;
@@ -551,17 +564,69 @@ fn draw_value(f: &mut Frame, app: &App, v: &ValueDlg) {
     draw_buttons(f, &g.buttons, button());
 }
 
+/// The file dialogs: rows of text, selectors, check boxes, a list and a path field, then the buttons.
+fn draw_file(f: &mut Frame, app: &App, d: &FileDlg) {
+    let v = d.view(app.size);
+    boxed(f, v.outer, &v.title, BLUE);
+    let focus = d.focus();
+    for row in &v.rows {
+        let r = row.rect;
+        let on = row.field == Some(focus);
+        let bg = if on { SURFACE0 } else { MANTLE };
+        let room = r.width as usize;
+        let label_style = Style::default().fg(if on { BLUE } else { SUBTEXT }).bg(bg);
+        let plain = Style::default().fg(TEXT).bg(bg);
+        match &row.item {
+            Item::Text(t, tone) => {
+                let st = match tone {
+                    Tone::Plain => Style::default().fg(TEXT).bg(MANTLE),
+                    Tone::Dim => Style::default().fg(SUBTEXT).bg(MANTLE),
+                    Tone::Head => Style::default().fg(LAVENDER).bg(MANTLE).add_modifier(Modifier::BOLD),
+                    Tone::Err => Style::default().fg(RED).bg(MANTLE),
+                    Tone::Warn => Style::default().fg(YELLOW).bg(MANTLE).add_modifier(Modifier::BOLD),
+                };
+                put(f, r.x, r.y, &truncate(t, room), room, st);
+            }
+            Item::Selector { label, text } => {
+                fill(f, r, Style::default().bg(bg));
+                put(f, r.x, r.y, label, v.label_w as usize, label_style);
+                put(f, r.x + v.label_w, r.y, &truncate(text, room.saturating_sub(v.label_w as usize)), room, plain);
+            }
+            Item::Check { text, on: checked } => {
+                fill(f, r, Style::default().bg(bg));
+                put(f, r.x, r.y, &truncate(&format!("[{}] {text}", if *checked { "x" } else { " " }), room), room, plain);
+            }
+            Item::List { text, on: checked, cur } => {
+                fill(f, r, Style::default().bg(if *cur { SURFACE1 } else { MANTLE }));
+                let st = Style::default().fg(TEXT).bg(if *cur { SURFACE1 } else { MANTLE });
+                put(f, r.x, r.y, &truncate(&format!("{}[{}] {text}", if *cur { "▸" } else { " " }, if *checked { "x" } else { " " }), room), room, st);
+            }
+            Item::Edit { label } => {
+                fill(f, r, Style::default().bg(bg));
+                put(f, r.x, r.y, label, v.label_w as usize, label_style);
+                if let Some(e) = d.editor() {
+                    let fr = Rect::new(r.x + v.label_w, r.y, r.width.saturating_sub(v.label_w), 1);
+                    fill(f, fr, Style::default().bg(SURFACE1));
+                    render_ta(f, &e.ta, fr);
+                }
+            }
+        }
+    }
+    draw_buttons(f, &v.buttons, button());
+}
+
 fn draw_dialog(f: &mut Frame, app: &App, d: &Dialog) {
     match d {
         Dialog::Review { .. } => return draw_review(f, app, d),
         Dialog::Value(v) => return draw_value(f, app, v),
+        Dialog::File(d) => return draw_file(f, app, d),
         _ => {}
     }
     let g = dialog_geo(app.size, d);
     match d {
         Dialog::Message { title, .. } => boxed(f, g.outer, title, RED),
         Dialog::Confirm { title, .. } => boxed(f, g.outer, title, YELLOW),
-        Dialog::Review { .. } | Dialog::Value(_) => {}
+        Dialog::Review { .. } | Dialog::Value(_) | Dialog::File(_) => {}
         Dialog::Safe { .. } => boxed(f, g.outer, "Safe Mode", BLUE),
     }
     let inner = g.outer.width.saturating_sub(4) as usize;
@@ -646,6 +711,9 @@ pub const HELP: &[&str] = &[
     "  +  add row    -  delete row    u  undo cell/row    o  sort by column",
     "  f  filter (column op value && …)    [ ]  page    r  reload",
     "  Ctrl+S  commit    Ctrl+Z  discard (asks first)",
+    "Files",
+    "  ^X export CSV/JSON    ^O import CSV (^I is Tab)    ^B backup .sql    ^L restore .sql    ~ and Tab work in paths",
+    "  In the SQL editor ^X cuts a selection, else exports; ^B moves the cursor (use the Backup button)",
     "SQL tab",
     "  F5 or Ctrl+R  run statement at cursor or selection    F6 or Ctrl+G  run all",
     "  In the results (Tab): arrows select a cell    v  view the whole value (read-only)",

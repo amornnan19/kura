@@ -1,7 +1,10 @@
 use super::app::*;
+use super::filedlg::{BackupOpts, ExportSource, FileDlg, Format, ReadFor};
+use super::files::{Csv, ImportReq, ImportRow};
 use super::model::*;
 use super::ui;
 use super::workspace::*;
+use super::wsfiles::{FileEnv, Loaded};
 use super::widgets::{buttons, hit};
 use crate::core::{Core, CoreError};
 use crate::store::{Connection, Store};
@@ -10,6 +13,8 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- helpers
@@ -867,7 +872,7 @@ fn help_lists_keys_and_the_selection_note() {
     // on a small screen it scrolls to the note
     let mut app = new_app(60, 20);
     app.handle(ch('?'));
-    for _ in 0..30 {
+    for _ in 0..40 {
         app.handle(key(KeyCode::Down));
     }
     assert!(screen(&app).contains("terminals) while you drag"), "{}", screen(&app));
@@ -2581,4 +2586,1281 @@ fn the_driver_and_address_columns_do_not_run_together() {
     app.on_msg(list(vec![c], &[]));
     let s = screen(&app);
     assert!(s.contains("postgres 127.0.0.1:16601/kura"), "{s}");
+}
+
+// ---------------------------------------------------------------- files: export, import, backup, restore
+
+/// A home directory of its own with a `Downloads` folder in it, so no test reads or writes the real one.
+fn file_env() -> (FileEnv, PathBuf) {
+    let home = temp_dir();
+    let dir = home.join("Downloads");
+    std::fs::create_dir_all(&dir).unwrap();
+    (FileEnv { home: Some(home.clone()), dir, stamp: Some("20260102-0304".into()), data_dir: None }, home)
+}
+
+/// `workspace()` with the file features pointed at a temporary home.
+fn files_app(w: u16, h: u16, safe: u8) -> (App, PathBuf) {
+    let (env, home) = file_env();
+    let mut app = new_app(w, h);
+    app.set_env(env);
+    app.on_msg(Msg::Opened(Ok(opened(safe))));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(page_msg(&app, 1, customers_page()));
+    (app, home)
+}
+
+fn file_dlg(app: &App) -> &FileDlg {
+    match &app.dialog {
+        Some(Dialog::File(d)) => d,
+        other => panic!("no file dialog: {other:?}"),
+    }
+}
+
+/// Replace what the focused path field holds.
+fn set_path(app: &mut App, text: &str) {
+    app.handle(ctrl('a'));
+    app.handle(ctrl('k'));
+    type_text(app, text);
+}
+
+fn status(app: &App) -> String {
+    app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+}
+
+fn written(path: &str, rows: usize) -> Written {
+    Written { path: path.into(), bytes: 10, rows, cap: None }
+}
+
+fn csv_of(text: &str) -> Arc<Csv> {
+    Arc::new(Csv::parse(text, "orders.csv").unwrap())
+}
+
+fn csv_loaded(text: &str) -> Loaded {
+    Loaded::Csv { csv: csv_of(text), tables: None }
+}
+
+/// Ctrl+B asks for the tables first; hand the app the list it already has, as Core would.
+fn open_backup(app: &mut App) {
+    let a = app.handle(ctrl('b'));
+    assert!(matches!(a.as_slice(), [Action::Tables { .. }]), "{a:?}");
+    answer_tables(app);
+}
+
+fn answer_tables(app: &mut App) {
+    let tables = ws(app).tables.clone();
+    let gen = ws(app).gen;
+    app.on_msg(Msg::Tables { gen, res: Ok(tables) });
+}
+
+/// Hand the app the answer of a read of `file`.
+fn file_read(app: &mut App, file: &str, loaded: Loaded) -> Vec<Action> {
+    app.on_msg(Msg::FileRead { gen: ws(app).gen, file: file.into(), res: Ok(loaded) })
+}
+
+#[test]
+fn ctrl_x_exports_the_table_with_its_filter_and_sort() {
+    let (mut app, home) = files_app(120, 40, 0);
+    // sort by the name column, then filter
+    app.handle(key(KeyCode::Right));
+    let a = app.handle(ch('o'));
+    assert!(matches!(a.as_slice(), [Action::LoadPage { seq: 2, .. }]), "{a:?}");
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    app.handle(ch('f'));
+    type_text(&mut app, "name contains a");
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::LoadPage { seq: 3, .. }]), "{a:?}");
+    app.on_msg(page_msg(&app, 3, customers_page()));
+
+    assert!(app.handle(ctrl('x')).is_empty());
+    let s = screen(&app);
+    for needle in ["Export table", "Table customers", "Filter: name contains a", "Sorted by name ascending", "Format", "CSV", "Save to", "Downloads/customers.csv"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    let a = app.handle(key(KeyCode::Enter));
+    match a.as_slice() {
+        [Action::Export { source: ExportSource::Table { entry, sort, filters }, fmt: Format::Csv, path, conn, .. }] => {
+            assert_eq!((entry.name.as_str(), conn.as_str()), ("customers", "a"));
+            assert_eq!(sort.as_ref(), Some(&("name".to_string(), false)));
+            assert_eq!(filters.len(), 1);
+            assert_eq!(path, &home.join("Downloads").join("customers.csv"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(app.dialog.is_none());
+    assert!(ws(&app).job.as_deref().unwrap().starts_with("Exporting"));
+    assert!(screen(&app).lines().last().unwrap().contains("Exporting"), "{}", screen(&app));
+
+    // the answer
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Ok(written("/x/customers.csv", 2)) });
+    assert_eq!(status(&app), "Exported 2 rows to /x/customers.csv");
+    assert!(ws(&app).job.is_none());
+}
+
+#[test]
+fn an_export_cut_at_the_row_cap_says_so() {
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    let w = Written { cap: Some(1_000_000), ..written("/x/c.csv", 1_000_000) };
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Ok(w) });
+    assert_eq!(status(&app), "Exported 1,000,000 rows to /x/c.csv (first 1,000,000)");
+}
+
+#[test]
+fn the_export_format_selector_changes_the_default_name_until_the_path_is_edited() {
+    let (mut app, home) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Up));
+    app.handle(key(KeyCode::Right));
+    assert!(screen(&app).contains("JSON") && screen(&app).contains("customers.json"), "{}", screen(&app));
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Export { fmt: Format::Json, path, .. }] if path == &home.join("Downloads/customers.json")), "{a:?}");
+    // a path typed by the user is kept when the format changes
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Ok(written("/x", 1)) });
+    app.handle(ctrl('x'));
+    set_path(&mut app, "/tmp/mine.txt");
+    app.handle(key(KeyCode::Up));
+    app.handle(key(KeyCode::Right));
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Export { fmt: Format::Json, path, .. }] if path == &PathBuf::from("/tmp/mine.txt")), "{a:?}");
+}
+
+#[test]
+fn an_existing_file_is_not_replaced_until_y_answers_the_question() {
+    let (mut app, home) = files_app(120, 40, 0);
+    let target = home.join("Downloads/customers.csv");
+    std::fs::write(&target, "old").unwrap();
+    app.handle(ctrl('x'));
+    // Enter asks; nothing is sent
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(file_dlg(&app).asking());
+    assert!(screen(&app).contains("y = replace · n = back"), "{}", screen(&app));
+    assert!(screen(&app).contains("[Replace]"), "{}", screen(&app));
+    // Enter, Esc and n all mean no, and the dialog stays for another try
+    for k in [key(KeyCode::Enter), key(KeyCode::Esc), ch('n')] {
+        assert!(app.handle(k).is_empty());
+        assert!(!file_dlg(&app).asking());
+        assert!(app.handle(key(KeyCode::Enter)).is_empty());
+        assert!(file_dlg(&app).asking());
+    }
+    // any other key changes nothing
+    assert!(app.handle(ch('x')).is_empty());
+    assert!(file_dlg(&app).asking());
+    // y replaces
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Export { path, .. }] if path == &target), "{a:?}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old", "the dialog itself writes nothing");
+
+    // the same through the buttons
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Ok(written("/x", 1)) });
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    let g = file_dlg(&app).view(app.size);
+    let (bx, by) = center(g.buttons[1].rect);
+    assert!(app.handle(down(bx, by)).is_empty());
+    assert!(!file_dlg(&app).asking());
+    app.handle(key(KeyCode::Enter));
+    let g = file_dlg(&app).view(app.size);
+    let (bx, by) = center(g.buttons[0].rect);
+    assert!(matches!(app.handle(down(bx, by)).as_slice(), [Action::Export { .. }]));
+}
+
+#[test]
+fn the_replace_question_keeps_the_end_of_the_file_name_on_a_narrow_screen() {
+    let (mut app, home) = files_app(40, 12, 0);
+    std::fs::write(home.join("Downloads/customers.csv"), "old").unwrap();
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    let line = screen(&app).lines().find(|l| l.contains("y = replace")).unwrap().to_string();
+    assert!(line.contains("ers.csv") && line.find("ers.csv") < line.find("y = replace"), "{line}");
+}
+
+#[test]
+fn the_path_prompt_refuses_folders_and_missing_directories() {
+    let (mut app, home) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    set_path(&mut app, &format!("{}/Downloads", home.display()));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("is a folder"), "{}", screen(&app));
+    set_path(&mut app, &format!("{}/nope/x.csv", home.display()));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("does not exist"), "{}", screen(&app));
+    set_path(&mut app, "");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Type the path"), "{}", screen(&app));
+    // ~ means the home directory
+    set_path(&mut app, "~/Downloads/x.csv");
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Export { path, .. }] if path == &home.join("Downloads/x.csv")), "{a:?}");
+}
+
+#[test]
+fn tab_completes_a_path_and_lists_the_ambiguous() {
+    let (mut app, home) = files_app(120, 40, 0);
+    let d = home.join("Downloads");
+    for f in ["orders-a.csv", "orders-b.csv", "report.csv"] {
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    app.handle(ctrl('x'));
+    set_path(&mut app, "~/Downloads/rep");
+    app.handle(key(KeyCode::Tab));
+    assert!(screen(&app).contains("~/Downloads/report.csv"), "{}", screen(&app));
+    set_path(&mut app, "~/Downloads/o");
+    app.handle(key(KeyCode::Tab));
+    let s = screen(&app);
+    assert!(s.contains("~/Downloads/orders-") && s.contains("orders-a.csv  orders-b.csv"), "{s}");
+}
+
+#[test]
+fn export_needs_a_loaded_idle_tab_and_no_job_in_flight() {
+    let (mut app, _) = files_app(120, 40, 0);
+    // a reload in flight
+    app.handle(ch('r'));
+    assert!(app.handle(ctrl('x')).is_empty());
+    assert!(app.dialog.is_none());
+    assert_eq!(status(&app), BUSY);
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    // a job in flight locks the tabs: no second dialog, no reload, no commit, no SQL
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    for k in [ctrl('x'), ctrl('b'), ctrl('l'), ctrl('o')] {
+        assert!(app.handle(k).is_empty());
+        assert!(app.dialog.is_none(), "{:?}", app.dialog);
+        assert_eq!(status(&app), BUSY);
+    }
+    assert!(app.handle(ch('r')).is_empty());
+    assert!(app.handle(ch(']')).is_empty());
+    edit_cell(&mut app, 0, 1, "x");
+    assert!(app.handle(ctrl('s')).is_empty(), "no commit while a file job runs");
+    app.handle(ch('n'));
+    type_text(&mut app, "SELECT 1");
+    assert!(app.handle(key(KeyCode::F(5))).is_empty(), "no query while a file job runs");
+    // the answer unlocks them
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Ok(written("/x", 1)) });
+    assert!(matches!(app.handle(key(KeyCode::F(5))).as_slice(), [Action::RunSql { .. }]));
+}
+
+#[test]
+fn an_answer_of_another_generation_or_a_failed_job_is_handled_like_other_answers() {
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    let gen = ws(&app).gen;
+    app.on_msg(Msg::Exported { gen: gen + 1000, res: Ok(written("/x", 1)) });
+    assert!(ws(&app).job.is_some(), "a stale answer leaves the job alone");
+    assert!(status(&app).is_empty());
+    // a task that panicked unlocks the tabs and says so
+    app.on_msg(Msg::Failed { gen: Some(gen), message: "Internal error while running that action".into() });
+    assert!(ws(&app).job.is_none());
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, .. }) if title == "Error"));
+}
+
+#[test]
+fn an_export_that_fails_is_shown() {
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Err(err("Could not write /x: Permission denied")) });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Export failed" && lines[0].contains("Permission denied")), "{:?}", app.dialog);
+    assert!(ws(&app).job.is_none());
+}
+
+#[test]
+fn the_sql_tab_exports_its_result_grid() {
+    let (env, _) = file_env();
+    let mut app = sql_results_app();
+    app.set_env(env);
+    // Tab to the results, where Ctrl+X cannot mean cut
+    app.handle(key(KeyCode::Tab));
+    app.handle(ctrl('x'));
+    let s = screen(&app);
+    assert!(s.contains("Export result") && s.contains("2 columns · 2 rows") && s.contains("result.csv"), "{s}");
+    let a = app.handle(key(KeyCode::Enter));
+    match a.as_slice() {
+        [Action::Export { source: ExportSource::Rows { columns, rows, truncated }, .. }] => {
+            assert_eq!(columns.as_slice(), ["n", "text"]);
+            assert_eq!(rows.len(), 2);
+            assert!(!truncated);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ctrl_x_in_the_sql_editor_cuts_a_selection_and_exports_when_nothing_is_selected() {
+    let (env, _) = file_env();
+    let mut app = sql_results_app();
+    app.set_env(env);
+    // editor focus, text typed, nothing selected: export
+    assert!(app.handle(ctrl('x')).is_empty());
+    assert!(matches!(app.dialog, Some(Dialog::File(_))), "{:?}", app.dialog);
+    app.handle(key(KeyCode::Esc));
+    assert!(app.dialog.is_none());
+    // with a selection it cuts
+    app.handle(key(KeyCode::Home));
+    app.handle(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)));
+    app.handle(ctrl('x'));
+    assert!(app.dialog.is_none());
+    assert_eq!(sql_tab(&app).text(), "ELECT 1", "the selected first character was cut");
+}
+
+#[test]
+fn exporting_with_nothing_to_export_says_so() {
+    let (env, _) = file_env();
+    let mut app = sql_workspace(100, 30, 0);
+    app.set_env(env.clone());
+    app.handle(ctrl('x'));
+    assert!(app.dialog.is_none());
+    assert!(status(&app).contains("run a query"), "{}", status(&app));
+    // no tab at all
+    let mut app = new_app(100, 30);
+    app.set_env(env);
+    app.on_msg(Msg::Opened(Ok(opened(0))));
+    app.handle(ctrl('x'));
+    assert!(status(&app).contains("open a table"), "{}", status(&app));
+}
+
+#[test]
+fn ctrl_o_asks_for_a_csv_and_reads_it() {
+    let (mut app, home) = files_app(120, 40, 0);
+    assert!(app.handle(ctrl('o')).is_empty());
+    let s = screen(&app);
+    assert!(s.contains("Import a CSV file") && s.contains("~/Downloads/"), "{s}");
+    // a file that is not there
+    set_path(&mut app, "~/Downloads/missing.csv");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("No such file"), "{}", screen(&app));
+    // one that is
+    std::fs::write(home.join("Downloads/orders.csv"), "a,b\n1,2\n").unwrap();
+    set_path(&mut app, "~/Downloads/orders.csv");
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::ReadFile { purpose: ReadFor::Import, path, .. }] if path == &home.join("Downloads/orders.csv")), "{a:?}");
+    assert!(app.dialog.is_none());
+    assert!(ws(&app).job.is_some());
+    // Tab is Tab, not Ctrl+I: it never opens the import dialog
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(key(KeyCode::Tab));
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn the_import_preview_lists_what_will_happen_and_ctrl_s_imports() {
+    let (mut app, _) = files_app(120, 40, 0);
+    let csv = csv_of("id;name;extra\n1;\"Aiko\nT\";x\n2;Somchai;y\n");
+    // the current table (customers) is the default target; its columns are asked for
+    let a = file_read(&mut app, "orders.csv", Loaded::Csv { csv, tables: None });
+    let seq = match a.as_slice() {
+        [Action::Structure { entry, seq, .. }] => {
+            assert_eq!(entry.name, "customers");
+            *seq
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(ws(&app).job.is_none());
+    let s = screen(&app);
+    for needle in ["Import CSV", "orders.csv", "semicolon delimiter", "3 columns", "2 rows", "id | name | extra", "‹ customers ›", "Reading the columns"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    app.on_msg(Msg::Structure { gen: ws(&app).gen, seq, table: "customers".into(), res: Ok(vec!["id".into(), "NAME".into(), "city".into()]) });
+    let s = screen(&app);
+    assert!(s.contains("Matches id, NAME · skips extra"), "{s}");
+    // Enter only moves on: the preview opened by itself
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(matches!(app.dialog, Some(Dialog::File(_))));
+    let a = app.handle(ctrl('s'));
+    match a.as_slice() {
+        [Action::Import { req, confirmed: false, .. }] => {
+            assert_eq!((req.table.as_str(), req.create), ("customers", false));
+            assert_eq!(req.columns, ["id", "NAME"]);
+            assert_eq!(req.skipped, ["extra"]);
+            assert_eq!(req.rows[0], [Some("1".to_string()), Some("Aiko\nT".to_string())]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(app.dialog.is_none());
+    assert!(ws(&app).job.as_deref().unwrap().starts_with("Importing"));
+}
+
+#[test]
+fn a_new_table_import_takes_the_name_and_the_null_choice() {
+    let (mut app, _) = files_app(120, 40, 0);
+    file_read(&mut app, "My Orders.csv", csv_loaded("id,note\n1,\n"));
+    // Home: the first choice is the new table; its name comes from the file
+    app.handle(key(KeyCode::Home));
+    let s = screen(&app);
+    assert!(s.contains("‹ new table ›") && s.contains("my_orders") && s.contains("Creates a table with 2 TEXT"), "{s}");
+    app.handle(key(KeyCode::Down));
+    app.handle(ctrl('a'));
+    app.handle(ctrl('k'));
+    type_text(&mut app, "orders2");
+    app.handle(key(KeyCode::Down));
+    app.handle(ch(' '));
+    let a = app.handle(ctrl('s'));
+    match a.as_slice() {
+        [Action::Import { req, .. }] => {
+            assert_eq!((req.table.as_str(), req.create), ("orders2", true));
+            assert_eq!(req.rows[0][1], None, "an empty cell is NULL when asked");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_import_refuses_what_cannot_work_and_says_why() {
+    let (mut app, _) = files_app(120, 40, 0);
+    // no column matches the table
+    let a = file_read(&mut app, "x.csv", csv_loaded("p,q\n1,2\n"));
+    let seq = match a.as_slice() {
+        [Action::Structure { seq, .. }] => *seq,
+        other => panic!("{other:?}"),
+    };
+    // before the columns are known
+    assert!(app.handle(ctrl('s')).is_empty());
+    assert!(screen(&app).contains("Still reading"), "{}", screen(&app));
+    app.on_msg(Msg::Structure { gen: ws(&app).gen, seq, table: "customers".into(), res: Ok(vec!["id".into()]) });
+    assert!(app.handle(ctrl('s')).is_empty());
+    assert!(screen(&app).contains("No CSV column matches"), "{}", screen(&app));
+    // an empty new-table name
+    app.handle(key(KeyCode::Home));
+    app.handle(key(KeyCode::Down));
+    app.handle(ctrl('a'));
+    app.handle(ctrl('k'));
+    assert!(app.handle(ctrl('s')).is_empty());
+    assert!(screen(&app).contains("Type a name"), "{}", screen(&app));
+    // a file with a header and no rows: refused for an existing table, allowed for a new one (empty table)
+    let mut app = files_app(120, 40, 0).0;
+    let a = file_read(&mut app, "x.csv", csv_loaded("a,b\n"));
+    let seq = match a.as_slice() {
+        [Action::Structure { seq, .. }] => *seq,
+        other => panic!("{other:?}"),
+    };
+    app.on_msg(Msg::Structure { gen: ws(&app).gen, seq, table: "customers".into(), res: Ok(vec!["a".into()]) });
+    assert!(app.handle(ctrl('s')).is_empty());
+    assert!(screen(&app).contains("no data rows"), "{}", screen(&app));
+    app.handle(key(KeyCode::Home));
+    let a = app.handle(ctrl('s'));
+    assert!(matches!(a.as_slice(), [Action::Import { req, .. }] if req.create && req.rows.is_empty() && req.columns == ["a", "b"]), "{a:?}");
+}
+
+#[test]
+fn a_stale_structure_answer_does_not_fill_the_current_choice() {
+    let (mut app, _) = files_app(120, 40, 0);
+    let a = file_read(&mut app, "x.csv", csv_loaded("id,name\n1,a\n"));
+    let first = match a.as_slice() {
+        [Action::Structure { seq, .. }] => *seq,
+        other => panic!("{other:?}"),
+    };
+    // move to the next table: a new request for it
+    let a = app.handle(key(KeyCode::Right));
+    let second = match a.as_slice() {
+        [Action::Structure { entry, seq, .. }] => {
+            assert_eq!(entry.name, "orders");
+            *seq
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(second > first);
+    let gen = ws(&app).gen;
+    // the first answer comes late: it is remembered for its own table but does not end the wait for the second
+    app.on_msg(Msg::Structure { gen, seq: first, table: "customers".into(), res: Ok(vec!["id".into()]) });
+    assert!(screen(&app).contains("Reading the columns"), "{}", screen(&app));
+    app.on_msg(Msg::Structure { gen, seq: second, table: "orders".into(), res: Ok(vec!["id".into(), "name".into()]) });
+    assert!(screen(&app).contains("Matches 2 column(s): id, name"), "{}", screen(&app));
+    // going back needs no new request: the columns are kept
+    assert!(app.handle(key(KeyCode::Left)).is_empty());
+    // an answer for a closed workspace is dropped
+    app.on_msg(Msg::Structure { gen: gen + 1, seq: 99, table: "orders".into(), res: Err(err("boom")) });
+}
+
+#[test]
+fn safe_mode_level_one_reviews_an_import_and_level_two_refuses_it() {
+    let (mut app, _) = files_app(120, 40, 1);
+    file_read(&mut app, "x.csv", csv_loaded("id\n1\n"));
+    app.handle(key(KeyCode::Home));
+    let a = app.handle(ctrl('s'));
+    let req = match a.as_slice() {
+        [Action::Import { req, confirmed: false, .. }] => req.clone(),
+        other => panic!("{other:?}"),
+    };
+    // Core answers with the statements to confirm
+    app.on_msg(Msg::Imported { gen: ws(&app).gen, req: req.clone(), res: Err(confirm_err(&["INSERT INTO \"x\" (\"id\") VALUES ('1') (1 rows)"])) });
+    assert!(ws(&app).job.is_none());
+    match &app.dialog {
+        Some(Dialog::Review { statements, then: Then::Import(r), yes, .. }) => {
+            assert!(statements[0].contains("INSERT INTO"));
+            assert_eq!(yes, "Import");
+            assert!(Arc::ptr_eq(r, &req));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Enter does not confirm it; y sends the same import confirmed
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Import { req: r, confirmed: true, .. }] if Arc::ptr_eq(r, &req)), "{a:?}");
+    assert!(ws(&app).job.is_some());
+    // level 2: Core refuses and the message is shown
+    app.on_msg(Msg::Imported { gen: ws(&app).gen, req, res: Err(err("Safe Mode: \"Alpha\" is read-only. Turn Safe Mode off to change data or structure.")) });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Import failed" && lines[0].contains("read-only")), "{:?}", app.dialog);
+    assert!(ws(&app).job.is_none());
+}
+
+#[test]
+fn safe_mode_level_one_reviews_a_restore_and_level_two_refuses_it() {
+    let (mut app, home) = files_app(120, 40, 1);
+    std::fs::write(home.join("Downloads/dump.sql"), "x").unwrap();
+    app.handle(ctrl('l'));
+    assert!(screen(&app).contains("Restore from a .sql file"), "{}", screen(&app));
+    set_path(&mut app, "~/Downloads/dump.sql");
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::ReadFile { purpose: ReadFor::Restore, .. }]), "{a:?}");
+    let sql = Arc::new("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);".to_string());
+    file_read(&mut app, "dump.sql", Loaded::Sql { text: sql.clone(), count: 2, head: vec!["CREATE TABLE t (a INT)".into(), "INSERT INTO t VALUES (1)".into()] });
+    let s = screen(&app);
+    for needle in ["Run 2 statements from dump.sql on Alpha?", "CREATE TABLE t (a INT)", "Every statement runs in one transaction"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    // Enter does not run it; y does
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(app.dialog.is_some());
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Restore { sql: s, confirmed: false, .. }] if Arc::ptr_eq(s, &sql)), "{a:?}");
+    // level 1: Core wants the statements confirmed
+    app.on_msg(Msg::Restored { gen: ws(&app).gen, sql: sql.clone(), res: Err(confirm_err(&["CREATE TABLE t (a INT)"])) });
+    assert!(matches!(&app.dialog, Some(Dialog::Review { then: Then::Restore(_), yes, .. }) if yes == "Restore"), "{:?}", app.dialog);
+    let a = app.handle(ch('y'));
+    assert!(matches!(a.as_slice(), [Action::Restore { confirmed: true, .. }]), "{a:?}");
+    // level 2
+    app.on_msg(Msg::Restored { gen: ws(&app).gen, sql, res: Err(err("Safe Mode: \"Alpha\" is read-only.")) });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, .. }) if title == "Restore failed"), "{:?}", app.dialog);
+}
+
+#[test]
+fn a_restore_on_mysql_carries_the_ddl_note() {
+    let (mut app, _) = files_app(120, 40, 0);
+    app.ws.as_mut().unwrap().conn.conn.driver = "mysql".into();
+    file_read(&mut app, "d.sql", Loaded::Sql { text: Arc::new("x".into()), count: 1, head: vec!["CREATE TABLE t (a INT)".into()] });
+    assert!(screen(&app).contains("MySQL saves structure changes"), "{}", screen(&app));
+}
+
+#[test]
+fn an_import_or_restore_refreshes_the_tables_and_open_tabs() {
+    let (mut app, _) = files_app(120, 40, 0);
+    let gen = ws(&app).gen;
+    let req = Arc::new(ImportReq { table: "customers".into(), schema: String::new(), create: false, columns: vec!["id".into()], rows: vec![vec![Some("1".into())]], skipped: vec!["name".into()] });
+    let tables: Vec<TableEntry> = serde_json::from_value(json!([{ "name": "customers", "kind": "table" }, { "name": "fresh", "kind": "table" }])).unwrap();
+    let a = app.on_msg(Msg::Imported { gen, req, res: Ok(Ran { rows: 1, statements: 0, ms: 3, tables: tables.clone() }) });
+    assert_eq!(ws(&app).tables.len(), 2);
+    assert_eq!(status(&app), "Imported 1 row into customers (3 ms) · skipped columns: name");
+    assert!(matches!(a.as_slice(), [Action::LoadPage { .. }]), "the open table of that name is reloaded: {a:?}");
+    app.on_msg(page_msg(&app, 2, customers_page()));
+    // pending edits keep their tab as it is
+    edit_cell(&mut app, 0, 1, "kept");
+    let sql = Arc::new("x".to_string());
+    let a = app.on_msg(Msg::Restored { gen, sql, res: Ok(Ran { rows: 0, statements: 4, ms: 9, tables }) });
+    assert!(a.is_empty(), "{a:?}");
+    assert_eq!(data(&app).pending(), 1);
+    assert!(status(&app).starts_with("Restored 4 statements in 9 ms") && status(&app).contains("pending changes"), "{}", status(&app));
+}
+
+#[test]
+fn ctrl_b_opens_the_backup_dialog_and_sends_the_choice() {
+    let (mut app, home) = files_app(120, 40, 0);
+    open_backup(&mut app);
+    let s = screen(&app);
+    for needle in ["Backup to a .sql file", "All tables and views", "customers", "big_orders", "Structure", "Data", "Add DROP", "Alpha-20260102-0304.sql"] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    // everything ticked: no names (the whole database)
+    let a = app.handle(key(KeyCode::Enter));
+    match a.as_slice() {
+        [Action::Backup { opts, path, .. }] => {
+            assert_eq!(opts, &BackupOpts { names: vec![], structure: true, data: true, drop: false });
+            assert_eq!(path, &home.join("Downloads/Alpha-20260102-0304.sql"));
+        }
+        other => panic!("{other:?}"),
+    }
+    app.on_msg(Msg::BackedUp { gen: ws(&app).gen, res: Ok(Written { bytes: 12_345, ..written("/x/b.sql", 0) }) });
+    assert_eq!(status(&app), "Backup saved to /x/b.sql (12.1 KB)");
+    // untick the first table, drop-before-create on, data off
+}
+
+#[test]
+fn the_backup_dialog_ticks_tables_and_options_by_key_and_by_click() {
+    let (mut app, _) = files_app(120, 40, 0);
+    open_backup(&mut app);
+    // up to the check boxes, then the list
+    for _ in 0..4 {
+        app.handle(key(KeyCode::Up));
+    }
+    // list: cursor on "all"; down to customers, space unticks it
+    app.handle(key(KeyCode::Down));
+    app.handle(ch(' '));
+    assert!(screen(&app).contains("[ ] customers"), "{}", screen(&app));
+    assert!(screen(&app).contains("[ ] All tables"), "{}", screen(&app));
+    // structure off, drop on (the next fields)
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch(' '));
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Tab));
+    app.handle(ch(' '));
+    let a = app.handle(key(KeyCode::Enter));
+    match a.as_slice() {
+        [Action::Backup { opts, .. }] => assert_eq!(opts, &BackupOpts { names: vec!["orders".into(), "big_orders".into()], structure: false, data: true, drop: true }),
+        other => panic!("{other:?}"),
+    }
+    app.on_msg(Msg::BackedUp { gen: ws(&app).gen, res: Ok(written("/x", 0)) });
+    // clicking the rows
+    open_backup(&mut app);
+    let v = file_dlg(&app).view(app.size);
+    let row = |text: &str| v.rows.iter().find(|r| matches!(&r.item, super::filedlg::Item::Check { text: t, .. } | super::filedlg::Item::List { text: t, .. } if t.starts_with(text))).unwrap().rect;
+    let (x, y) = center(row("All tables"));
+    app.handle(down(x, y));
+    assert!(screen(&app).contains("[ ] customers") && screen(&app).contains("[ ] orders"), "{}", screen(&app));
+    let (x, y) = center(row("Data"));
+    app.handle(down(x, y));
+    // nothing ticked, then no part ticked
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Tick at least one table"), "{}", screen(&app));
+    let (x, y) = center(row("All tables"));
+    app.handle(down(x, y));
+    let (x, y) = center(row("Structure"));
+    app.handle(down(x, y));
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("Tick structure, data or both"), "{}", screen(&app));
+}
+
+#[test]
+fn a_backup_to_an_existing_file_asks_first() {
+    let (mut app, home) = files_app(120, 40, 0);
+    let target = home.join("Downloads/Alpha-20260102-0304.sql");
+    std::fs::write(&target, "old").unwrap();
+    open_backup(&mut app);
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&app).contains("y = replace · n = back"), "{}", screen(&app));
+    // Enter and n are no; only y replaces
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(!file_dlg(&app).asking());
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(file_dlg(&app).asking());
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Backup { .. }]));
+}
+
+#[test]
+fn the_file_buttons_open_the_dialogs() {
+    let (mut app, _) = files_app(120, 40, 0);
+    let g = geo_of(&app);
+    // top bar
+    let top = top_buttons(g.top, ws(&app).safe_label());
+    let find = |id: TopBtn| top.iter().find(|p| p.id == id).map(|p| center(p.rect)).unwrap();
+    let (x, y) = find(TopBtn::Backup);
+    let a = app.handle(down(x, y));
+    assert!(matches!(a.as_slice(), [Action::Tables { .. }]), "{a:?}");
+    answer_tables(&mut app);
+    assert!(matches!(file_dlg(&app), FileDlg::Backup(_)));
+    app.handle(key(KeyCode::Esc));
+    let (x, y) = find(TopBtn::Restore);
+    app.handle(down(x, y));
+    assert!(matches!(file_dlg(&app), FileDlg::Open(d) if d.purpose == ReadFor::Restore));
+    app.handle(key(KeyCode::Esc));
+    // data toolbar
+    let (_, two) = data_buttons(&data_geo(g.content), 0);
+    for (id, want) in [(DBtn::Export, "Export table"), (DBtn::Import, "Import a CSV file")] {
+        let (x, y) = center(two.iter().find(|p| p.id == id).unwrap().rect);
+        app.handle(down(x, y));
+        assert!(screen(&app).contains(want), "{want}:\n{}", screen(&app));
+        app.handle(key(KeyCode::Esc));
+    }
+    // the tables pane
+    let b = import_button(g.left).expect("room for the button at this width");
+    let (x, y) = center(b.rect);
+    app.handle(down(x, y));
+    assert!(matches!(file_dlg(&app), FileDlg::Open(d) if d.purpose == ReadFor::Import));
+    app.handle(key(KeyCode::Esc));
+    // SQL toolbar
+    let (env, _) = file_env();
+    let mut app = sql_results_app();
+    app.set_env(env);
+    let g = geo_of(&app);
+    let (run, _) = sql_buttons(&sql_geo(g.content), 1);
+    let (x, y) = center(run.iter().find(|p| p.id == SBtn::Export).unwrap().rect);
+    app.handle(down(x, y));
+    assert!(screen(&app).contains("Export result"), "{}", screen(&app));
+}
+
+#[test]
+fn the_keys_work_at_60x20_where_some_buttons_do_not_fit() {
+    let (mut app, _) = files_app(60, 20, 0);
+    let g = geo_of(&app);
+    assert!(top_buttons(g.top, "Safe: off").iter().all(|p| !matches!(p.id, TopBtn::Backup | TopBtn::Restore)), "the top bar keeps its room for the name");
+    assert!(screen(&app).contains("Alpha") && screen(&app).contains("Disconnect"));
+    for (k, want) in [(ctrl('x'), "Export table"), (ctrl('o'), "Import a CSV file"), (ctrl('b'), "Backup to a .sql file"), (ctrl('l'), "Restore from a .sql file")] {
+        app.handle(k);
+        if want.starts_with("Backup") {
+            answer_tables(&mut app);
+        }
+        let s = screen(&app);
+        assert!(s.contains(want), "{want} at 60x20:\n{s}");
+        // the buttons are on screen
+        let v = file_dlg(&app).view(app.size);
+        assert!(v.buttons.len() == 2 && v.outer.y + v.outer.height <= 20, "{want}: {:?}", v.outer);
+        app.handle(key(KeyCode::Esc));
+    }
+}
+
+#[test]
+fn the_file_dialogs_draw_at_every_size_without_panicking() {
+    for (w, h) in [(120, 40), (60, 20), (40, 12), (20, 6), (10, 4), (1, 1), (0, 0)] {
+        for key_ in ['x', 'o', 'b', 'l'] {
+            let (mut app, _) = files_app(w, h, 0);
+            app.handle(ctrl(key_));
+            if key_ == 'b' {
+                answer_tables(&mut app);
+            }
+            render(&app);
+            app.handle(key(KeyCode::Down));
+            app.handle(key(KeyCode::Up));
+            render(&app);
+        }
+        let (mut app, _) = files_app(w, h, 0);
+        file_read(&mut app, "x.csv", csv_loaded("id,name\n1,สวัสดี\n2,b\n"));
+        render(&app);
+        let (mut app, _) = files_app(w, h, 0);
+        file_read(&mut app, "d.sql", Loaded::Sql { text: Arc::new("x".into()), count: 1, head: vec!["x".into()] });
+        render(&app);
+    }
+}
+
+#[test]
+fn a_file_dialog_is_never_replaced_by_an_answer_and_never_replaces_one() {
+    let (mut app, _) = files_app(120, 40, 1);
+    edit_cell(&mut app, 0, 1, "x");
+    assert!(matches!(app.handle(ctrl('s')).as_slice(), [Action::Commit { .. }]));
+    open_backup(&mut app);
+    // a Safe Mode review arriving for an edit: the backup form stays, the note goes to the status line
+    app.on_msg(commit_msg(&app, Err(confirm_err(&["UPDATE x"]))));
+    assert!(matches!(app.dialog, Some(Dialog::File(_))), "{:?}", app.dialog);
+    assert!(status(&app).contains("Changes not sent"), "{}", status(&app));
+    app.handle(key(KeyCode::Esc));
+    // a file read finishing while another question is open: dropped with a note
+    let (mut app, _) = files_app(120, 40, 1);
+    edit_cell(&mut app, 0, 1, "x");
+    app.handle(ctrl('s'));
+    app.on_msg(commit_msg(&app, Err(confirm_err(&["UPDATE x"]))));
+    file_read(&mut app, "x.csv", csv_loaded("a\n1\n"));
+    assert!(matches!(app.dialog, Some(Dialog::Review { .. })), "{:?}", app.dialog);
+    assert!(status(&app).contains("Not opened"), "{}", status(&app));
+    // and the other way: with the review open, Ctrl+X does nothing (keys belong to the review)
+    assert!(app.handle(ctrl('x')).is_empty());
+    assert!(matches!(app.dialog, Some(Dialog::Review { .. })));
+}
+
+#[test]
+fn an_error_while_reading_a_file_is_shown() {
+    let (mut app, _) = files_app(120, 40, 0);
+    app.on_msg(Msg::FileRead { gen: ws(&app).gen, file: "x".into(), res: Err("/x is not UTF-8 text".into()) });
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Could not read the file" && lines[0].contains("UTF-8")), "{:?}", app.dialog);
+}
+
+#[test]
+fn paste_goes_into_the_path_field() {
+    let (mut app, home) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    set_path(&mut app, "");
+    app.handle(Event::Paste(format!("{}/Downloads/pasted.csv\n", home.display())));
+    let a = app.handle(key(KeyCode::Enter));
+    assert!(matches!(a.as_slice(), [Action::Export { path, .. }] if path == &home.join("Downloads/pasted.csv")), "{a:?}");
+}
+
+/// The screen as running text: box borders gone, wrapped lines joined.
+fn flat(app: &App) -> String {
+    screen(app).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn statements(n: usize) -> String {
+    (1..=n).map(|i| format!("INSERT INTO t VALUES ({i});")).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn the_restore_review_says_how_many_statements_run_not_how_many_are_listed() {
+    let (mut app, _) = files_app(100, 70, 1);
+    let sql = Arc::new(statements(30));
+    let first: Vec<String> = (1..=20).map(|i| format!("INSERT INTO t VALUES ({i})")).collect();
+    let first: Vec<&str> = first.iter().map(String::as_str).collect();
+    app.on_msg(Msg::Restored { gen: ws(&app).gen, sql, res: Err(confirm_err(&first)) });
+    let s = flat(&app);
+    assert!(s.contains("30 statements will run on Alpha") && s.contains("the first 20 are listed"), "{s}");
+    assert!(s.contains("… and 10 more not shown"), "{s}");
+    assert!(!s.contains("20 statements will run"), "{s}");
+    // the extra line is not numbered like a statement
+    assert!(!s.contains("21. …"), "{s}");
+    // a short file keeps the plain header
+    let (mut app, _) = files_app(100, 40, 1);
+    app.on_msg(Msg::Restored { gen: ws(&app).gen, sql: Arc::new(statements(3)), res: Err(confirm_err(&["INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)"])) });
+    let s = flat(&app);
+    assert!(s.contains("3 statements will run on Alpha:") && !s.contains("more not shown"), "{s}");
+    // y still sends the whole text, confirmed
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Restore { confirmed: true, .. }]));
+}
+
+#[test]
+fn the_import_review_says_what_the_import_does() {
+    let (mut app, _) = files_app(100, 40, 1);
+    let rows: Vec<ImportRow> = (0..250).map(|i| vec![Some(i.to_string())]).collect();
+    let mk = |create| Arc::new(ImportReq { table: "fresh".into(), schema: String::new(), create, columns: vec!["id".into()], rows: rows.clone(), skipped: vec![] });
+    app.on_msg(Msg::Imported { gen: ws(&app).gen, req: mk(true), res: Err(confirm_err(&["CREATE TABLE \"fresh\" (\"id\" TEXT) (250 rows)"])) });
+    let s = flat(&app);
+    assert!(s.contains("This creates table fresh and inserts 250 rows on Alpha:") && s.contains("CREATE TABLE"), "{s}");
+    app.handle(key(KeyCode::Esc));
+    app.on_msg(Msg::Imported { gen: ws(&app).gen, req: mk(false), res: Err(confirm_err(&["INSERT INTO \"fresh\" (\"id\") VALUES ('0') (250 rows)"])) });
+    let s = flat(&app);
+    assert!(s.contains("This inserts 250 rows into fresh on Alpha:"), "{s}");
+}
+
+#[test]
+fn a_backup_from_another_database_warns_in_the_question_and_in_the_review() {
+    let (mut app, _) = files_app(100, 40, 1);
+    let text = "-- Kura backup of \"shop\" (PostgreSQL)\n\nCREATE TABLE t (a INT);\n";
+    let sql = Arc::new(text.to_string());
+    file_read(&mut app, "b.sql", Loaded::Sql { text: sql.clone(), count: 1, head: vec!["CREATE TABLE t (a INT)".into()] });
+    let warn = "This backup was made from PostgreSQL; restoring into SQLite may fail part-way.";
+    assert!(screen(&app).replace(['\n', '│'], " ").split_whitespace().collect::<Vec<_>>().join(" ").contains(&warn.split_whitespace().collect::<Vec<_>>().join(" ")), "{}", screen(&app));
+    app.handle(ch('y'));
+    app.on_msg(Msg::Restored { gen: ws(&app).gen, sql, res: Err(confirm_err(&["CREATE TABLE t (a INT)"])) });
+    let flat = screen(&app).replace(['\n', '│'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains(&warn.split_whitespace().collect::<Vec<_>>().join(" ")), "{flat}");
+    // the same kind of database gets no warning
+    let (mut app, _) = files_app(100, 40, 0);
+    file_read(&mut app, "b.sql", Loaded::Sql { text: Arc::new("-- Kura backup of \"s\" (SQLite)\n\nSELECT 1;".into()), count: 1, head: vec![] });
+    assert!(!screen(&app).contains("may fail part-way"), "{}", screen(&app));
+}
+
+#[test]
+fn leaving_while_a_file_job_runs_asks_first_and_only_y_agrees() {
+    let (mut app, _) = files_app(120, 40, 0);
+    file_read(&mut app, "d.sql", Loaded::Sql { text: Arc::new("SELECT 1;".into()), count: 1, head: vec![] });
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Restore { .. }]));
+    assert_eq!(ws(&app).job_name(), Some("restore"));
+    // Ctrl+C asks, Enter and Esc do not quit, y does
+    assert!(app.handle(ctrl('c')).is_empty());
+    assert!(matches!(&app.dialog, Some(Dialog::Confirm { lines, then: Then::QuitJob, .. }) if lines[0] == "A restore is still running. Quit anyway? It may be cut off part-way."), "{:?}", app.dialog);
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(app.dialog.is_some());
+    assert!(app.handle(ctrl('c')).is_empty(), "a second Ctrl+C is not a yes here");
+    assert!(app.dialog.is_some());
+    assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Quit]));
+    // a click on the button agrees too
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ctrl('c'));
+    let g = dialog_geo(app.size, app.dialog.as_ref().unwrap());
+    let (x, y) = center(g.buttons[0].rect);
+    assert!(matches!(app.handle(down(x, y)).as_slice(), [Action::Quit]));
+    // Esc keeps working
+    let (mut app, _) = files_app(120, 40, 0);
+    app.handle(ctrl('b'));
+    answer_tables(&mut app);
+    app.handle(key(KeyCode::Esc));
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Enter));
+    app.handle(ctrl('c'));
+    assert!(app.handle(key(KeyCode::Esc)).is_empty());
+    assert!(app.dialog.is_none() && ws(&app).job.is_some());
+}
+
+#[test]
+fn disconnecting_while_a_file_job_runs_asks_by_every_route() {
+    for route in 0..3 {
+        let (mut app, _) = files_app(120, 40, 0);
+        app.handle(ctrl('x'));
+        app.handle(key(KeyCode::Enter));
+        let a = match route {
+            0 => app.handle(key(KeyCode::F(3))),
+            1 => app.handle(ch('d')),
+            _ => {
+                let top = top_buttons(geo_of(&app).top, ws(&app).safe_label());
+                let (x, y) = center(top.iter().find(|p| p.id == TopBtn::Disconnect).unwrap().rect);
+                app.handle(down(x, y))
+            }
+        };
+        assert!(a.is_empty(), "route {route}: {a:?}");
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm { lines, then: Then::DisconnectJob, .. }) if lines[0] == "An export is still running. Disconnect anyway? It may be cut off part-way."), "route {route}: {:?}", app.dialog);
+        assert!(app.handle(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.screen, Screen::Workspace);
+        assert!(matches!(app.handle(ch('y')).as_slice(), [Action::Disconnect(_)]), "route {route}");
+        assert_eq!(app.screen, Screen::Connections);
+    }
+    // with no job it disconnects at once, as before
+    let (mut app, _) = files_app(120, 40, 0);
+    assert!(matches!(app.handle(key(KeyCode::F(3))).as_slice(), [Action::Disconnect(_)]));
+}
+
+#[test]
+fn nothing_is_exported_or_backed_up_into_the_data_folder() {
+    let (mut env, home) = file_env();
+    let data = home.join("kura-data");
+    std::fs::create_dir_all(&data).unwrap();
+    env.data_dir = Some(data.clone());
+    let mut app = new_app(120, 40);
+    app.set_env(env);
+    app.on_msg(Msg::Opened(Ok(opened(0))));
+    app.handle(key(KeyCode::Enter));
+    app.on_msg(page_msg(&app, 1, customers_page()));
+    let refused = "That folder is Kura's data folder; pick another place";
+    let try_path = |app: &mut App, p: &str| {
+        set_path(app, p);
+        app.handle(key(KeyCode::Enter))
+    };
+    app.handle(ctrl('x'));
+    for p in [format!("{}/x.csv", data.display()), format!("{}/Downloads/../kura-data/x.csv", home.display()), "~/kura-data/x.csv".to_string()] {
+        assert!(try_path(&mut app, &p).is_empty(), "{p}");
+        assert!(screen(&app).contains(refused), "{p}\n{}", screen(&app));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&data, home.join("Downloads/link")).unwrap();
+        assert!(try_path(&mut app, "~/Downloads/link/x.csv").is_empty());
+        assert!(screen(&app).contains(refused), "{}", screen(&app));
+    }
+    // a place next to it is fine
+    assert!(matches!(try_path(&mut app, "~/kura-data-2.csv").as_slice(), [Action::Export { .. }]));
+    app.on_msg(Msg::Exported { gen: ws(&app).gen, res: Ok(written("/x", 1)) });
+    // the same for a backup
+    open_backup(&mut app);
+    assert!(try_path(&mut app, "~/kura-data/b.sql").is_empty());
+    assert!(screen(&app).contains(refused), "{}", screen(&app));
+}
+
+#[tokio::test]
+async fn the_tasks_refuse_the_data_folder_too_and_write_through_a_temp_file() {
+    let (core, mut app, home, dir) = files_core_app().await;
+    app.handle(ch('n'));
+    type_text(&mut app, "SELECT 1 AS a");
+    send(&core, &mut app, key(KeyCode::F(5))).await;
+    // an action built by something other than the dialog still cannot write into the data folder
+    let id = ws(&app).id().to_string();
+    let src = super::filedlg::ExportSource::Rows { columns: Arc::new(vec!["a".into()]), rows: Arc::new(vec![vec![Some("1".into())]]), truncated: false };
+    let msg = super::exec(&core, Action::Export { gen: ws(&app).gen, conn: id, source: src, fmt: Format::Csv, path: dir.join("sneaky.csv") }).await;
+    assert!(matches!(&msg, Msg::Exported { res: Err(e), .. } if e.message.contains("data folder")), "{msg:?}");
+    assert!(!dir.join("sneaky.csv").exists());
+    drop(home);
+}
+
+#[tokio::test]
+async fn files_are_written_through_a_temp_file_that_never_stays() {
+    let d = temp_dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let left = |d: &std::path::Path| std::fs::read_dir(d).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    // a new file: mode 0644, nothing else left in the folder
+    super::write_file(&d.join("new.csv"), b"one").await.unwrap();
+    assert_eq!(std::fs::read(d.join("new.csv")).unwrap(), b"one");
+    assert_eq!(left(&d), ["new.csv"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&d.join("new.csv")), 0o644);
+        // an existing file keeps its mode (and is replaced whole)
+        std::fs::write(d.join("old.sql"), "old contents that are longer").unwrap();
+        std::fs::set_permissions(d.join("old.sql"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::write_file(&d.join("old.sql"), b"new").await.unwrap();
+        assert_eq!(std::fs::read(d.join("old.sql")).unwrap(), b"new");
+        assert_eq!(mode(&d.join("old.sql")), 0o600);
+    }
+    // a failure removes its temp file and leaves the target as it was
+    std::fs::create_dir(d.join("adir")).unwrap();
+    let e = super::write_file(&d.join("adir"), b"x").await.unwrap_err();
+    assert!(e.message.starts_with("Could not write "), "{}", e.message);
+    let mut names = left(&d);
+    names.sort();
+    assert_eq!(names, ["adir", "new.csv", "old.sql"], "no .kura-tmp file stays");
+    let e = super::write_file(&d.join("nofolder/x.csv"), b"x").await.unwrap_err();
+    assert!(e.message.contains("Could not write"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[tokio::test]
+async fn a_byte_order_mark_is_not_part_of_a_sql_file_or_a_csv_header() {
+    let d = temp_dir();
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("b.sql"), "\u{feff}-- Kura backup of \"x\" (SQLite)\n\nCREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\n").unwrap();
+    std::fs::write(d.join("b.csv"), "\u{feff}id,name\n1,a\n").unwrap();
+    match super::read_file(d.join("b.sql"), ReadFor::Restore, "sqlite".into()).await.unwrap() {
+        Loaded::Sql { text, count, head } => {
+            assert!(text.starts_with("-- Kura backup"), "{text:?}");
+            assert_eq!(count, 2);
+            assert!(head[0].starts_with("CREATE TABLE"), "the BOM is not in the first statement: {head:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    match super::read_file(d.join("b.csv"), ReadFor::Import, "sqlite".into()).await.unwrap() {
+        Loaded::Csv { csv, .. } => assert_eq!(csv.header, ["id", "name"]),
+        other => panic!("{other:?}"),
+    }
+    // a CSV over 64 MB is refused before it is read (a sparse file: nothing is written)
+    let big = std::fs::File::create(d.join("big.csv")).unwrap();
+    big.set_len(65 * 1024 * 1024).unwrap();
+    let e = super::read_file(d.join("big.csv"), ReadFor::Import, "sqlite".into()).await.unwrap_err();
+    assert_eq!(e, "CSV files over 64 MB are not supported yet; split the file");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[tokio::test]
+async fn a_header_only_csv_creates_an_empty_table_through_core() {
+    let (core, mut app, home, _dir) = files_core_app().await;
+    std::fs::write(home.join("Downloads/empty.csv"), "id,name\n").unwrap();
+    app.handle(ctrl('o'));
+    set_path(&mut app, "~/Downloads/empty.csv");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ctrl('s')).await;
+    assert!(status(&app).starts_with("Imported 0 rows into empty ("), "{} {:?}", status(&app), app.dialog);
+    assert!(ws(&app).tables.iter().any(|t| t.name == "empty"));
+    app.handle(ch('n'));
+    type_text(&mut app, "SELECT count(*) FROM empty");
+    send(&core, &mut app, key(KeyCode::F(5))).await;
+    assert_eq!(sql_tab(&app).results[0].rows[0][0].as_deref(), Some("0"), "{:?}", sql_tab(&app).error);
+}
+
+// The same flows against a real Core on SQLite: what the tasks write and read.
+
+async fn files_core_app() -> (Core, App, PathBuf, PathBuf) {
+    let dir = temp_dir();
+    let st = Store::new(dir.clone()).unwrap();
+    crate::core::seed_demo(&st).await.unwrap();
+    let core = Core::new(st);
+    let (env, home) = file_env();
+    let mut app = App::new(Rect::new(0, 0, 120, 40));
+    app.set_env(env);
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    for a in app.handle(key(KeyCode::Enter)) {
+        run(&core, &mut app, a).await;
+    }
+    (core, app, home, dir)
+}
+
+/// Give the app an event and run what it asks for until it has nothing more to do.
+async fn send(core: &Core, app: &mut App, ev: Event) {
+    let mut actions = app.handle(ev);
+    while !actions.is_empty() {
+        let mut next = Vec::new();
+        for a in actions {
+            next.extend(run(core, app, a).await);
+        }
+        actions = next;
+    }
+}
+
+#[tokio::test]
+async fn export_writes_the_bytes_the_web_would_download() {
+    let (core, mut app, home, _dir) = files_core_app().await;
+    // a SQL tab that returns a formula, a NULL, Thai text, a comma, a quote and a number
+    app.handle(ch('n'));
+    type_text(&mut app, "SELECT '=1+1' AS f, NULL AS n, 'สวัสดี' AS t, 'a,b' AS c, 'say \"hi\"' AS q, '-5' AS num, '-x' AS neg");
+    send(&core, &mut app, key(KeyCode::F(5))).await;
+    assert_eq!(sql_tab(&app).results[0].rows.len(), 1, "{:?}", sql_tab(&app).error);
+    app.handle(key(KeyCode::Tab));
+    app.handle(ctrl('x'));
+    set_path(&mut app, "~/Downloads/out.csv");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    assert!(status(&app).starts_with("Exported 1 row to "), "{}", status(&app));
+    let bytes = std::fs::read(home.join("Downloads/out.csv")).unwrap();
+    let want = "\u{feff}f,n,t,c,q,num,neg\r\n'=1+1,,สวัสดี,\"a,b\",\"say \"\"hi\"\"\",-5,'-x";
+    assert_eq!(String::from_utf8(bytes).unwrap(), want);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(home.join("Downloads/out.csv")).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+    // JSON of the same result
+    app.handle(ctrl('x'));
+    app.handle(key(KeyCode::Up));
+    app.handle(key(KeyCode::Right));
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(home.join("Downloads/result.json")).unwrap()).unwrap();
+    assert_eq!(json[0]["n"], serde_json::Value::Null);
+    assert_eq!(json[0]["t"], "สวัสดี");
+    // a table: filter and sort reach Core::table_export, and the file is replaced after y
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Down));
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    assert_eq!(data(&app).entry.name, "customers");
+    app.handle(ch('f'));
+    type_text(&mut app, "name contains Somchai");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    app.handle(ctrl('x'));
+    set_path(&mut app, "~/Downloads/out.csv");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty(), "out.csv exists");
+    send(&core, &mut app, ch('y')).await;
+    let text = std::fs::read_to_string(home.join("Downloads/out.csv")).unwrap();
+    assert!(text.starts_with("\u{feff}id,") && text.contains("Somchai") && !text.contains("Aiko"), "{text}");
+    assert_eq!(text.matches("\r\n").count(), 1, "the header and the one filtered row: {text:?}");
+}
+
+#[tokio::test]
+async fn import_reads_quotes_newlines_semicolons_and_thai_into_a_new_and_an_existing_table() {
+    let (core, mut app, home, _dir) = files_core_app().await;
+    let file = home.join("Downloads/people.csv");
+    std::fs::write(&file, "\u{feff}id;name;note\r\n1;\"Aiko \"\"A\"\"\";\"two\nlines\"\r\n2;สมชาย;\r\n").unwrap();
+    // into a new table
+    app.handle(ctrl('o'));
+    set_path(&mut app, "~/Downloads/people.csv");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    let s = screen(&app);
+    assert!(s.contains("Import CSV") && s.contains("semicolon delimiter") && s.contains("2 rows"), "{s}");
+    // the open tab is not a table here (no tab): the target starts as a new table
+    assert!(s.contains("‹ new table ›") && s.contains("people"), "{s}");
+    send(&core, &mut app, ctrl('s')).await;
+    assert_eq!(status(&app), "Imported 2 rows into people (".to_string() + &status(&app)["Imported 2 rows into people (".len()..], "{}", status(&app));
+    assert!(status(&app).starts_with("Imported 2 rows into people ("), "{}", status(&app));
+    assert!(ws(&app).tables.iter().any(|t| t.name == "people"));
+    // read it back through the app: SQL tab
+    app.handle(ch('n'));
+    type_text(&mut app, "SELECT id, name, note, typeof(note) FROM people ORDER BY id");
+    send(&core, &mut app, key(KeyCode::F(5))).await;
+    let rows = &sql_tab(&app).results[0].rows;
+    assert_eq!(rows[0], [Some("1".to_string()), Some("Aiko \"A\"".to_string()), Some("two\nlines".to_string()), Some("text".to_string())]);
+    assert_eq!(rows[1][1].as_deref(), Some("สมชาย"));
+    assert_eq!(rows[1][2].as_deref(), Some(""), "empty cells stay empty text by default");
+
+    // into an existing table, matched by name (case-insensitive), the unmatched column skipped, empty as NULL
+    let file2 = home.join("Downloads/more.csv");
+    std::fs::write(&file2, "NAME,City,nope\nQuote,\"Q \"\"q\"\"\",x\nBlank,,y\n").unwrap();
+    app.handle(key(KeyCode::Esc));
+    app.handle(key(KeyCode::Esc));
+    app.handle(ctrl('o'));
+    set_path(&mut app, "~/Downloads/more.csv");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    // choose the customers table: from "new table" step right to it
+    for _ in 0..4 {
+        send(&core, &mut app, key(KeyCode::Right)).await;
+        if screen(&app).contains("‹ customers ›") {
+            break;
+        }
+    }
+    assert!(screen(&app).contains("‹ customers ›"), "{}", screen(&app));
+    assert!(screen(&app).contains("skips nope"), "{}", screen(&app));
+    app.handle(key(KeyCode::Down));
+    app.handle(ch(' '));
+    send(&core, &mut app, ctrl('s')).await;
+    assert!(status(&app).contains("Imported 2 rows into customers") && status(&app).contains("skipped columns: nope"), "{} {:?}", status(&app), app.dialog);
+    app.handle(ch('n'));
+    type_text(&mut app, "SELECT name, city FROM customers WHERE name IN ('Quote', 'Blank') ORDER BY name");
+    send(&core, &mut app, key(KeyCode::F(5))).await;
+    let rows = &sql_tab(&app).results[0].rows;
+    assert_eq!(rows.len(), 2, "{rows:?} {:?}", sql_tab(&app).error);
+    assert_eq!(rows[0], [Some("Blank".to_string()), None], "empty is NULL when ticked");
+    assert_eq!(rows[1], [Some("Quote".to_string()), Some("Q \"q\"".to_string())]);
+}
+
+#[tokio::test]
+async fn backup_and_restore_round_trip_a_blob_and_a_trigger_between_two_sqlite_files() {
+    use crate::store::Connection;
+    let (core, mut app, home, _dir) = files_core_app().await;
+    // a source database with a BLOB, a trigger, NULLs and Thai text
+    let src = home.join("src.db");
+    let dst = home.join("dst.db");
+    for f in [&src, &dst] {
+        std::fs::File::create(f).unwrap();
+        let mut c = Connection { name: f.file_name().unwrap().to_string_lossy().into_owned(), driver: "sqlite".into(), file: f.display().to_string(), ..Default::default() };
+        c.tag = "local".into();
+        core.create_connection(c).await.unwrap();
+    }
+    for a in app.handle(key(KeyCode::F(3))) {
+        run(&core, &mut app, a).await;
+    }
+    let list_now: ConnList = typed_list(&core).await;
+    let id_of = |n: &str| list_now.connections.iter().find(|c| c.conn.name == n).unwrap().conn.id.clone();
+    let (src_id, dst_id) = (id_of("src.db"), id_of("dst.db"));
+    for a in app.start() {
+        run(&core, &mut app, a).await;
+    }
+    let open = |app: &mut App, name: &str| {
+        let i = app.list.order().iter().position(|i| app.list.items[*i].conn.name == name).unwrap();
+        app.list.sel = i;
+    };
+    open(&mut app, "src.db");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    app.handle(ch('n'));
+    let setup = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, data BLOB, qty INTEGER); CREATE TABLE log (msg TEXT); CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN INSERT INTO log VALUES ('added ' || NEW.name); END; INSERT INTO items VALUES (1, 'สวัสดี', X'00FF10', 3); INSERT INTO items (id, name, data, qty) VALUES (2, NULL, NULL, NULL)";
+    type_text(&mut app, setup);
+    send(&core, &mut app, key(KeyCode::F(6))).await;
+    assert!(sql_tab(&app).error.is_none(), "{:?}", sql_tab(&app).error);
+    // back up the source
+    app.handle(key(KeyCode::Tab));
+    send(&core, &mut app, ctrl('b')).await;
+    set_path(&mut app, "~/Downloads/backup.sql");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    assert!(status(&app).starts_with("Backup saved to ") && status(&app).contains("backup.sql"), "{} {:?}\n{}", status(&app), app.dialog, screen(&app));
+    let sql = std::fs::read_to_string(home.join("Downloads/backup.sql")).unwrap();
+    assert!(sql.contains("CREATE TRIGGER") && sql.to_uppercase().contains("00FF10"), "{sql}");
+    // restore it into the second database
+    send(&core, &mut app, key(KeyCode::F(3))).await;
+    open(&mut app, "dst.db");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    app.handle(ctrl('l'));
+    set_path(&mut app, "~/Downloads/backup.sql");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    assert!(screen(&app).contains("Run ") && screen(&app).contains("statements from backup.sql on dst.db?"), "{}", screen(&app));
+    send(&core, &mut app, ch('y')).await;
+    assert!(status(&app).starts_with("Restored "), "{}", status(&app));
+    assert!(ws(&app).tables.iter().any(|t| t.name == "items") && ws(&app).tables.iter().any(|t| t.name == "log"));
+    // compare through Core: the same rows, the BLOB's bytes, and the trigger still fires
+    let q = |sql: &str| sql.to_string();
+    let probe = "SELECT id, name, hex(data), qty, typeof(data) FROM items ORDER BY id";
+    let a = core.run_query(&src_id, &q(probe), false).await.unwrap();
+    let b = core.run_query(&dst_id, &q(probe), false).await.unwrap();
+    assert_eq!(a["results"][0]["rows"], b["results"][0]["rows"], "{a} vs {b}");
+    assert_eq!(b["results"][0]["rows"][0][2], "00FF10");
+    core.run_query(&dst_id, "INSERT INTO items (id, name) VALUES (3, 'new')", false).await.unwrap();
+    let log = core.run_query(&dst_id, "SELECT msg FROM log ORDER BY rowid", false).await.unwrap();
+    assert_eq!(log["results"][0]["rows"].as_array().unwrap().last().unwrap()[0], "added new");
+}
+
+async fn typed_list(core: &Core) -> ConnList {
+    serde_json::from_value(core.list_connections().await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn safe_mode_applies_to_import_and_restore_through_core() {
+    let (core, mut app, home, _dir) = files_core_app().await;
+    std::fs::write(home.join("Downloads/in.csv"), "id,name\n100,Zed\n").unwrap();
+    std::fs::write(home.join("Downloads/in.sql"), "CREATE TABLE zz (a INT);").unwrap();
+    let id = ws(&app).id().to_string();
+    // level 1: the Review shows what Core returned, and y runs it
+    core.set_safe_mode(&id, 1).await.unwrap();
+    app.handle(ctrl('o'));
+    set_path(&mut app, "~/Downloads/in.csv");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ctrl('s')).await;
+    match &app.dialog {
+        Some(Dialog::Review { statements, then: Then::Import(_), .. }) => assert!(statements[0].contains("CREATE TABLE") && statements[0].contains("(1 rows)"), "{statements:?}"),
+        other => panic!("{other:?}"),
+    }
+    send(&core, &mut app, ch('y')).await;
+    assert!(status(&app).starts_with("Imported 1 row into "), "{}", status(&app));
+    app.handle(ctrl('l'));
+    set_path(&mut app, "~/Downloads/in.sql");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert!(matches!(&app.dialog, Some(Dialog::Review { statements, then: Then::Restore(_), .. }) if statements[0].contains("CREATE TABLE zz")), "{:?}", app.dialog);
+    assert!(!ws(&app).tables.iter().any(|t| t.name == "zz"), "nothing ran before the answer");
+    send(&core, &mut app, ch('y')).await;
+    assert!(ws(&app).tables.iter().any(|t| t.name == "zz"));
+    // level 2: both are refused by Core and nothing changes
+    core.set_safe_mode(&id, 2).await.unwrap();
+    std::fs::write(home.join("Downloads/in2.sql"), "CREATE TABLE zz2 (a INT);").unwrap();
+    app.handle(ctrl('l'));
+    set_path(&mut app, "~/Downloads/in2.sql");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ch('y')).await;
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Restore failed" && lines[0].contains("read-only")), "{:?}", app.dialog);
+    app.handle(key(KeyCode::Esc));
+    app.handle(ctrl('o'));
+    set_path(&mut app, "~/Downloads/in.csv");
+    send(&core, &mut app, key(KeyCode::Enter)).await;
+    send(&core, &mut app, ctrl('s')).await;
+    assert!(matches!(&app.dialog, Some(Dialog::Message { title, lines }) if title == "Import failed" && lines[0].contains("read-only")), "{:?}", app.dialog);
+    assert!(!ws(&app).tables.iter().any(|t| t.name == "zz2"));
 }

@@ -5,14 +5,23 @@
 //! file owns the terminal and runs each `Action` as a task whose answer comes back as a `Msg`.
 
 mod app;
+mod filedlg;
+mod files;
 mod model;
 mod ui;
 mod widgets;
 mod workspace;
+mod wsfiles;
 
 use crate::core::{Core, CoreError, TableQuery};
-use crate::db;
+use crate::{db, ops};
 use app::{Action, App, Msg};
+use model::Written;
+use filedlg::{BackupOpts, ExportSource, Format, ReadFor};
+use files::{csv_write, json_write, Csv, ImportReq};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+use wsfiles::Loaded;
 use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, EventStream};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -108,6 +117,7 @@ pub async fn run(core: Core) -> anyhow::Result<()> {
     let (mut terminal, _guard) = enter_terminal()?;
     let size = terminal.size()?;
     let mut app = App::new(Rect::new(0, 0, size.width, size.height));
+    app.set_data_dir(core.data_dir().to_path_buf());
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let mut events = EventStream::new();
     let mut pending = app.start();
@@ -211,7 +221,158 @@ async fn exec(core: &Core, action: Action) -> Msg {
             Msg::Committed { gen, tab, seq, res }
         }
         Action::RunSql { gen, conn, tab, seq, sql, confirmed } => Msg::Query { gen, tab, seq, res: typed(core.run_query(&conn, &sql, confirmed).await) },
+        Action::Export { gen, conn, source, fmt, path } => Msg::Exported { gen, res: export(core, &conn, source, fmt, &path).await },
+        Action::Backup { gen, conn, opts, path } => Msg::BackedUp { gen, res: backup(core, &conn, &opts, &path).await },
+        Action::Tables { gen, conn } => Msg::Tables { gen, res: typed::<model::TableList>(core.tables(&conn).await).map(|l| l.tables) },
+        Action::ReadFile { gen, conn, path, purpose, driver } => {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut res = read_file(path, purpose, driver).await;
+            // An import lists the tables it can go into: the list on screen may be out of date.
+            if let Ok(Loaded::Csv { tables, .. }) = &mut res {
+                *tables = typed::<model::TableList>(core.tables(&conn).await).ok().map(|l| l.tables);
+            }
+            Msg::FileRead { gen, file, res }
+        }
+        Action::Import { gen, conn, req, confirmed } => {
+            let (req, res) = import(core, &conn, req, confirmed).await;
+            Msg::Imported { gen, req, res }
+        }
+        Action::Restore { gen, conn, sql, confirmed } => {
+            let res = typed(core.restore(&conn, &sql, confirmed).await);
+            Msg::Restored { gen, sql, res }
+        }
+        Action::Structure { gen, conn, entry, seq } => {
+            let table = entry.label();
+            let res = typed::<model::Structure>(core.table_structure(&conn, &entry.schema, &entry.name).await).map(|s| s.columns.into_iter().map(|c| c.name).collect());
+            Msg::Structure { gen, seq, table, res }
+        }
     }
+}
+
+fn plain(message: impl Into<String>) -> CoreError {
+    CoreError { message: message.into(), needs_confirm: None }
+}
+
+/// Write `bytes` to `path` through a temporary file in the same folder, flushed to disk and then
+/// renamed over the target, so a failure never leaves half a file where a good one was. A new
+/// file gets mode 0644; an existing one keeps its mode. The temporary file goes on any error.
+async fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let fail = |e: std::io::Error| plain(format!("Could not write {}: {e}", path.display()));
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.kura-tmp-{}", uuid::Uuid::new_v4()));
+    let res: std::io::Result<()> = async {
+        let mut o = tokio::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        o.mode(0o644);
+        let mut f = o.open(&tmp).await?;
+        f.write_all(bytes).await?;
+        f.flush().await?;
+        if let Ok(meta) = tokio::fs::metadata(path).await {
+            f.set_permissions(meta.permissions()).await?;
+        }
+        f.sync_all().await?;
+        drop(f);
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(fail(e));
+    }
+    Ok(())
+}
+
+/// Refuse a path inside Kura's own data folder.
+fn outside_data_dir(core: &Core, path: &Path) -> Result<(), CoreError> {
+    if files::inside_dir(core.data_dir(), path) {
+        return Err(plain(filedlg::DATA_FOLDER));
+    }
+    Ok(())
+}
+
+async fn export(core: &Core, conn: &str, source: ExportSource, fmt: Format, path: &Path) -> Result<Written, CoreError> {
+    outside_data_dir(core, path)?;
+    let (columns, rows, cap) = match source {
+        ExportSource::Table { entry, sort, filters } => {
+            let q = TableQuery {
+                table: entry.name,
+                schema: entry.schema,
+                page: 0,
+                sort: sort.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
+                desc: sort.is_some_and(|s| s.1),
+                filters: model::filters_json(&filters),
+            };
+            let d: model::TableData = typed(core.table_export(conn, &q).await)?;
+            let cap = d.truncated.then_some(d.cap);
+            (Arc::new(d.columns), Arc::new(d.rows), cap)
+        }
+        ExportSource::Rows { columns, rows, truncated } => (columns, rows, truncated.then_some(db::QUERY_ROW_CAP as u64)),
+    };
+    let n = rows.len();
+    let text = tokio::task::spawn_blocking(move || match fmt {
+        Format::Csv => csv_write(&columns, &rows),
+        Format::Json => json_write(&columns, &rows),
+    })
+    .await
+    .map_err(|_| plain("Could not build the file"))?;
+    write_file(path, text.as_bytes()).await?;
+    Ok(model::Written { path: path.display().to_string(), bytes: text.len(), rows: n, cap })
+}
+
+async fn backup(core: &Core, conn: &str, opts: &BackupOpts, path: &Path) -> Result<Written, CoreError> {
+    outside_data_dir(core, path)?;
+    let dump = ops::DumpOptions { structure: opts.structure, data: opts.data, drop: opts.drop };
+    let (_, text) = core.backup(conn, &opts.names, &dump).await?;
+    write_file(path, text.as_bytes()).await?;
+    Ok(model::Written { path: path.display().to_string(), bytes: text.len(), rows: 0, cap: None })
+}
+
+/// The biggest file read into memory for a restore, and for an import (a CSV costs several
+/// times its size once it is parsed).
+const MAX_SQL_FILE: u64 = 256 * 1024 * 1024;
+const MAX_CSV_FILE: u64 = 64 * 1024 * 1024;
+
+async fn read_file(path: PathBuf, purpose: ReadFor, driver: String) -> Result<Loaded, String> {
+    let shown = path.display().to_string();
+    let meta = tokio::fs::metadata(&path).await.map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if purpose == ReadFor::Import && meta.len() > MAX_CSV_FILE {
+        return Err("CSV files over 64 MB are not supported yet; split the file".into());
+    }
+    if meta.len() > MAX_SQL_FILE {
+        return Err(format!("{shown} is larger than {} MB", MAX_SQL_FILE / 1024 / 1024));
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|e| format!("Could not read {shown}: {e}"))?;
+    let mut text = String::from_utf8(bytes).map_err(|_| format!("{shown} is not UTF-8 text"))?;
+    // A byte order mark (Excel and some editors write one) is not part of the first statement or header.
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    tokio::task::spawn_blocking(move || match purpose {
+        ReadFor::Import => Csv::parse(&text, &name).map(|c| Loaded::Csv { csv: Arc::new(c), tables: None }),
+        ReadFor::Restore => {
+            let stmts = ops::split_sql_for(files::dialect_of(&driver), &text);
+            if stmts.is_empty() {
+                return Err("The file has no SQL statements".to_string());
+            }
+            let head = stmts.iter().take(3).map(|s| s.chars().take(300).collect()).collect();
+            Ok(Loaded::Sql { count: stmts.len(), head, text: Arc::new(text) })
+        }
+    })
+    .await
+    .map_err(|_| "Could not read the file".to_string())?
+}
+
+/// Send the import. The rows are moved into the body and, when `Core` asks for a confirmation
+/// instead, moved back, so the same request can be sent again without a second copy.
+async fn import(core: &Core, conn: &str, req: Arc<ImportReq>, confirmed: bool) -> (Arc<ImportReq>, Result<model::Ran, CoreError>) {
+    let r = Arc::try_unwrap(req).unwrap_or_else(|a| ImportReq { table: a.table.clone(), schema: a.schema.clone(), create: a.create, columns: a.columns.clone(), rows: a.rows.clone(), skipped: a.skipped.clone() });
+    let body = ops::ImportBody { table: r.table, schema: r.schema, columns: r.columns, rows: r.rows, create: r.create, confirmed };
+    let res = typed(core.import(conn, &body).await);
+    let back = ImportReq { table: body.table, schema: body.schema, create: body.create, columns: body.columns, rows: body.rows, skipped: r.skipped };
+    (Arc::new(back), res)
 }
 
 #[cfg(test)]

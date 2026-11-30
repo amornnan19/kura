@@ -59,6 +59,15 @@ Keys (press `?` for the list in the app):
 - SQL tab: `F5` (or `Ctrl+R`) runs the statement at the cursor (or the selection), `F6` (or `Ctrl+G`) runs everything. Mac function keys are often media keys, so `Ctrl+T` (Safe Mode), `Ctrl+W` (close tab) and `Ctrl+PgUp`/`Ctrl+PgDn` (tabs) do the same as `F4`, `x`, `F7`/`F8`. While a text field (the SQL editor, a cell, the filter line) has the focus, `Ctrl+A/E/W/K/U` edit the text and `?` is a character (use `F1` for help); closing a SQL tab that has text asks first.
 - SQL results: after `Tab` into the results the arrows select a cell (a click does too) and `v` shows its whole value, read-only.
 - Safe Mode "ask" lists the statements first; `y` or clicking Run runs them (Enter does not), `Esc` cancels, arrows and the wheel scroll the list.
+- Files: `Ctrl+X` (or `[Export]`) writes the open table with its filter and sort, or the SQL result, as
+  CSV or JSON (CSV has a byte order mark, CRLF lines, and a leading `'` on text a spreadsheet would
+  run as a formula). `Ctrl+O` (or `[Import]`) reads a CSV (comma, semicolon, tab or pipe) into a table
+  or a new one after a preview; `Ctrl+B` (`[Backup]`) saves a `.sql` file and `Ctrl+L` (`[Restore]`)
+  runs one. Ctrl+I is Tab in a terminal, so import is `Ctrl+O`. In the SQL editor `Ctrl+X` cuts a
+  selection (it exports when nothing is selected) and `Ctrl+B` moves the cursor, so use the buttons or
+  leave the editor first. Path fields take `~` and `Tab` completion and ask before replacing a file
+  (`y`); files go to `~/Downloads` (or the current folder) unless you change the path. Safe Mode
+  applies to import and restore: "ask" shows the statements, "read only" refuses.
 - `Ctrl+C` quits from anywhere (it asks first when edits are pending); the terminal is restored on exit, on errors, on panics and on SIGTERM/SIGHUP. Pasting text (bracketed paste) goes into the focused field only.
 
 Mouse: click to select or open, double-click a cell to edit it, click a column header to
@@ -67,7 +76,7 @@ wheel and drag the divider between the panes. To select text with the mouse, hol
 (`Option` in some macOS terminals) while you drag, because the app owns the mouse. Terminals
 without mouse support still work with the keyboard alone.
 
-v1 limits: no structure editing, import/export, backup/restore or sync (use the web UI); one
+v1 limits: no structure editing or sync (use the web UI); one
 colour theme; paging, sorting and filtering ask you to commit or discard pending edits first;
 cells are edited as text (a binary column's text is stored as its bytes).
 

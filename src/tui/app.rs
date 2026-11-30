@@ -2,15 +2,20 @@
 //! `Action`s the runner should perform; `App::on_msg` folds a finished action back in.
 //! Neither touches the terminal or the database, so both are tested with plain values.
 
+use super::filedlg::{ExportSource, FileDlg, Format, BackupOpts, Out, ReadFor};
+use super::files::ImportReq;
 use super::model::*;
 use super::widgets::*;
 use super::workspace::Workspace;
+use super::wsfiles::{FileEnv, Loaded};
 use crate::core::CoreError;
 use crate::store::Connection;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui_textarea::{Input, Key, TextArea, WrapMode};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const TAGS: [&str; 5] = ["local", "testing", "development", "staging", "production"];
@@ -33,13 +38,32 @@ pub enum Action {
     LoadPage { gen: u64, conn: String, tab: u64, seq: u64, entry: TableEntry, page: u64, sort: Option<(String, bool)>, filters: Vec<FilterSpec> },
     Commit { gen: u64, conn: String, tab: u64, seq: u64, schema: String, table: String, changes: Vec<ChangeSpec>, confirmed: bool },
     RunSql { gen: u64, conn: String, tab: u64, seq: u64, sql: String, confirmed: bool },
+    /// Write a table (with its filter and sort) or a result to a CSV or JSON file.
+    Export { gen: u64, conn: String, source: ExportSource, fmt: Format, path: PathBuf },
+    Backup { gen: u64, conn: String, opts: BackupOpts, path: PathBuf },
+    /// The tables as they are now (a backup lists them; the list on screen may be old).
+    Tables { gen: u64, conn: String },
+    /// Read and parse a file for an import or a restore. An import also reads the tables.
+    ReadFile { gen: u64, conn: String, path: PathBuf, purpose: ReadFor, driver: String },
+    Import { gen: u64, conn: String, req: Arc<ImportReq>, confirmed: bool },
+    Restore { gen: u64, conn: String, sql: Arc<String>, confirmed: bool },
+    /// The columns of a table, for the import preview; the answer carries `seq`.
+    Structure { gen: u64, conn: String, entry: TableEntry, seq: u64 },
 }
 
 impl Action {
     /// The workspace generation the action was started for, when it belongs to one.
     pub fn gen(&self) -> Option<u64> {
         match self {
-            Action::SetSafeMode { gen, .. } | Action::RefreshConn { gen, .. } | Action::LoadPage { gen, .. } | Action::Commit { gen, .. } | Action::RunSql { gen, .. } => Some(*gen),
+            Action::SetSafeMode { gen, .. } | Action::RefreshConn { gen, .. } | Action::LoadPage { gen, .. } | Action::Commit { gen, .. }
+            | Action::RunSql { gen, .. }
+            | Action::Export { gen, .. }
+            | Action::Backup { gen, .. }
+            | Action::Tables { gen, .. }
+            | Action::ReadFile { gen, .. }
+            | Action::Import { gen, .. }
+            | Action::Restore { gen, .. }
+            | Action::Structure { gen, .. } => Some(*gen),
             _ => None,
         }
     }
@@ -61,6 +85,14 @@ pub enum Msg {
     Page { gen: u64, tab: u64, seq: u64, res: Result<Page, CoreError> },
     Committed { gen: u64, tab: u64, seq: u64, res: Result<Committed, CoreError> },
     Query { gen: u64, tab: u64, seq: u64, res: Result<QueryOutcome, CoreError> },
+    Exported { gen: u64, res: Result<Written, CoreError> },
+    BackedUp { gen: u64, res: Result<Written, CoreError> },
+    Tables { gen: u64, res: Result<Vec<TableEntry>, CoreError> },
+    FileRead { gen: u64, file: String, res: Result<Loaded, String> },
+    /// The request comes back with its answer, so a Safe Mode confirmation can send it again.
+    Imported { gen: u64, req: Arc<ImportReq>, res: Result<Ran, CoreError> },
+    Restored { gen: u64, sql: Arc<String>, res: Result<Ran, CoreError> },
+    Structure { gen: u64, seq: u64, table: String, res: Result<Vec<String>, CoreError> },
 }
 
 /// What a confirmation dialog does on "yes".
@@ -69,11 +101,17 @@ pub enum Then {
     /// The changes are those the review dialog listed.
     Commit { tab: u64, changes: Vec<ChangeSpec> },
     RunSql(u64, String),
+    /// Safe Mode level 1 asked about an import or a restore: send the same one again, confirmed.
+    Import(Arc<ImportReq>),
+    Restore(Arc<String>),
     Discard(u64),
     CloseTab(u64),
     DeleteConn(String),
     Disconnect,
     Quit,
+    /// A file job is running: quitting or disconnecting may cut it off part-way. Only `y` or a click says yes.
+    QuitJob,
+    DisconnectJob,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,10 +120,13 @@ pub enum Dialog {
     Confirm { title: String, lines: Vec<String>, yes: String, then: Then },
     /// Safe Mode's list of statements before they run. It arrives asynchronously, so Enter
     /// (which the user may have been pressing for something else) does not confirm it.
-    Review { conn: String, statements: Vec<String>, yes: String, then: Then, scroll: usize },
+    /// `head` replaces the usual first line when what runs is more than the list shows.
+    Review { conn: String, statements: Vec<String>, yes: String, then: Then, scroll: usize, head: Option<String> },
     Safe { sel: u8 },
     /// A whole cell value, wrapped and scrollable; editable unless it came from a SQL result.
     Value(Box<ValueDlg>),
+    /// Export, backup, import or restore: a small form that ends in a file job.
+    File(Box<FileDlg>),
 }
 
 /// The cell a value dialog writes back to.
@@ -667,13 +708,17 @@ pub fn dialog_geo(size: Rect, d: &Dialog) -> DlgGeo {
             let b = buttons(outer.x + 2, outer.y + outer.height.saturating_sub(2), outer.x + outer.width, &[("Close", DlgBtn::Ok)]);
             DlgGeo { outer, text: Vec::new(), buttons: b }
         }
-        Dialog::Review { conn, statements, yes, scroll, .. } => {
-            let v = review_view(size, conn, statements, yes, *scroll);
+        Dialog::Review { conn, statements, yes, scroll, head, .. } => {
+            let v = review_view(size, conn, statements, yes, *scroll, head.as_deref());
             DlgGeo { outer: v.outer, text: Vec::new(), buttons: v.buttons }
         }
         Dialog::Value(v) => {
             let g = value_view(size, v);
             DlgGeo { outer: g.outer, text: Vec::new(), buttons: g.buttons }
+        }
+        Dialog::File(d) => {
+            let v = d.view(size);
+            DlgGeo { outer: v.outer, text: Vec::new(), buttons: v.buttons }
         }
         Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => {
             let w = size.width.saturating_sub(4).clamp(20, 76);
@@ -706,13 +751,14 @@ pub struct ReviewView {
 
 /// The review dialog laid out: numbered statements (continuation lines indented), scrolled by
 /// `scroll` lines, with a "… and N more" row whenever some are out of sight.
-pub fn review_view(size: Rect, conn: &str, statements: &[String], yes: &str, scroll: usize) -> ReviewView {
+pub fn review_view(size: Rect, conn: &str, statements: &[String], yes: &str, scroll: usize, head: Option<&str>) -> ReviewView {
     let w = size.width.saturating_sub(4).clamp(20, 80);
     let inner = w.saturating_sub(4) as usize;
     let mut lines: Vec<String> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     for (i, st) in statements.iter().enumerate() {
-        let num = format!("{}. ", i + 1);
+        // A line that starts with `…` says what is not listed; it is not a statement.
+        let num = if st.starts_with('…') { String::new() } else { format!("{}. ", i + 1) };
         let pad = " ".repeat(num.len());
         starts.push(lines.len());
         for (j, l) in wrap(std::slice::from_ref(st), inner.saturating_sub(num.len())).into_iter().enumerate() {
@@ -720,8 +766,8 @@ pub fn review_view(size: Rect, conn: &str, statements: &[String], yes: &str, scr
         }
     }
     let n = statements.len();
-    let head_text = format!("Safe Mode asks before changes. {n} statement{} will run on {conn}:", if n == 1 { "" } else { "s" });
-    let head: Vec<String> = wrap(&[head_text], inner).into_iter().take(3).collect();
+    let head_text = head.map(str::to_string).unwrap_or_else(|| format!("Safe Mode asks before changes. {n} statement{} will run on {conn}:", if n == 1 { "" } else { "s" }));
+    let head: Vec<String> = wrap(&[head_text], inner).into_iter().take(5).collect();
     // border, head, body, hint, buttons, border
     let fixed = 4 + head.len();
     let body_h = (lines.len().max(1)).min(size.height.saturating_sub(fixed as u16).max(1) as usize);
@@ -814,6 +860,8 @@ pub struct App {
     pub help_scroll: usize,
     pub status: Option<(String, bool)>,
     pub busy: Option<String>,
+    /// Home and default folders of the file features.
+    pub env: FileEnv,
     last_click: Option<(Instant, u16, u16)>,
 }
 
@@ -823,7 +871,21 @@ fn ctrl(k: &KeyEvent) -> bool {
 
 impl App {
     pub fn new(size: Rect) -> Self {
-        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, last_click: None }
+        App { size, screen: Screen::Connections, list: ConnScreen::new(), form: None, ws: None, dialog: None, help: false, help_scroll: 0, status: None, busy: None, env: FileEnv::system(), last_click: None }
+    }
+
+    /// Kura's data folder, where nothing is exported or backed up.
+    pub fn set_data_dir(&mut self, dir: PathBuf) {
+        self.env.data_dir = Some(dir);
+    }
+
+    /// Use these folders and time stamp for the file features (the tests do not touch the real home).
+    #[cfg(test)]
+    pub fn set_env(&mut self, env: FileEnv) {
+        if let Some(ws) = self.ws.as_mut() {
+            ws.env = env.clone();
+        }
+        self.env = env;
     }
 
     pub fn set_size(&mut self, size: Rect) {
@@ -863,6 +925,10 @@ impl App {
             v.paste(text);
             return;
         }
+        if let Some(Dialog::File(d)) = self.dialog.as_mut() {
+            d.paste(text);
+            return;
+        }
         if self.dialog.is_some() || self.help {
             return;
         }
@@ -891,6 +957,10 @@ impl App {
 
     /// Quit now, or after asking when some tab has edits that would be lost.
     fn quit(&mut self, fx: &mut Fx) {
+        if let Some(q) = self.job_question("Quit", Then::QuitJob) {
+            fx.dialog = Some(q);
+            return;
+        }
         let pending: usize = self.ws.as_ref().map_or(0, |w| w.tabs.iter().map(|t| t.pending()).sum());
         if pending == 0 {
             fx.actions.push(Action::Quit);
@@ -924,6 +994,7 @@ impl App {
                     Dialog::Review { .. } => "Changes not sent — answer the open question, then press Ctrl+S (or run) again".to_string(),
                     Dialog::Message { lines, .. } | Dialog::Confirm { lines, .. } => lines.join(" "),
                     Dialog::Value(_) => "Editor not opened — another question is open; the text typed for it was dropped".to_string(),
+                    Dialog::File(_) => "Not opened — another question is open; try again once it is answered".to_string(),
                     Dialog::Safe { .. } => String::new(),
                 };
                 self.status = Some((text, true));
@@ -946,7 +1017,24 @@ impl App {
         actions
     }
 
+    /// The question asked before leaving while a file job runs, or None when none does.
+    fn job_question(&self, what: &str, then: Then) -> Option<Dialog> {
+        let ws = self.ws.as_ref()?;
+        let name = ws.job_name()?;
+        let a = if name.starts_with(['a', 'e', 'i', 'o', 'u']) { "An" } else { "A" };
+        let mut line = format!("{a} {name} is still running. {what} anyway? It may be cut off part-way.");
+        let pending: usize = ws.tabs.iter().map(|t| t.pending()).sum();
+        if pending > 0 {
+            line.push_str(&format!(" {pending} pending change(s) are dropped too."));
+        }
+        Some(Dialog::Confirm { title: what.into(), lines: vec![line], yes: what.into(), then })
+    }
+
     fn disconnect(&mut self, actions: &mut Vec<Action>) {
+        if let Some(q) = self.job_question("Disconnect", Then::DisconnectJob) {
+            self.dialog = Some(q);
+            return;
+        }
         let Some(ws) = &self.ws else { return };
         if ws.has_pending() {
             self.dialog = Some(Dialog::Confirm {
@@ -1020,6 +1108,14 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Value(_))) {
             return self.value_key(k, fx);
         }
+        if matches!(self.dialog, Some(Dialog::File(_))) {
+            let size = self.size;
+            if let Some(Dialog::File(d)) = self.dialog.as_mut() {
+                let out = d.key(k, size);
+                self.file_out(out, fx);
+            }
+            return;
+        }
         let Some(d) = self.dialog.clone() else { return };
         match d {
             Dialog::Message { .. } => {
@@ -1028,6 +1124,8 @@ impl App {
                 }
             }
             Dialog::Confirm { then, .. } => match k.code {
+                // Leaving in the middle of a job: only `y` (or a click) agrees.
+                KeyCode::Enter if matches!(then, Then::QuitJob | Then::DisconnectJob) => {}
                 KeyCode::Enter | KeyCode::Char('y') => {
                     self.dialog = None;
                     self.confirm(then, fx);
@@ -1035,8 +1133,8 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => self.dialog = None,
                 _ => {}
             },
-            Dialog::Review { then, scroll, conn, statements, yes } => {
-                let v = review_view(self.size, &conn, &statements, &yes, scroll);
+            Dialog::Review { then, scroll, conn, statements, yes, head } => {
+                let v = review_view(self.size, &conn, &statements, &yes, scroll, head.as_deref());
                 let page = (v.rows.len().max(2) - 1) as isize;
                 let to = |d: isize| (v.scroll as isize + d).clamp(0, v.max_scroll as isize) as usize;
                 let new_scroll = match k.code {
@@ -1071,7 +1169,27 @@ impl App {
                 _ => {}
             },
             // Handled above, before the dialog is cloned.
-            Dialog::Value(_) => {}
+            Dialog::Value(_) | Dialog::File(_) => {}
+        }
+    }
+
+    /// Carry out what a file dialog asked: stay open, close, or start its job (which closes it).
+    /// Asking for a table's columns leaves the import preview open for the answer.
+    fn file_out(&mut self, out: Out, fx: &mut Fx) {
+        match out {
+            Out::Stay => {}
+            Out::Close => self.dialog = None,
+            Out::Structure { .. } => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.run_out(out, fx);
+                }
+            }
+            out => {
+                self.dialog = None;
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.run_out(out, fx);
+                }
+            }
         }
     }
 
@@ -1183,10 +1301,25 @@ impl App {
                     ws.commit_confirmed(tab, changes, fx);
                 }
             }
-            Then::Quit => fx.actions.push(Action::Quit),
+            Then::Quit | Then::QuitJob => fx.actions.push(Action::Quit),
+            Then::DisconnectJob => {
+                let mut a = Vec::new();
+                self.force_disconnect(&mut a);
+                fx.actions.extend(a);
+            }
             Then::RunSql(tab, sql) => {
                 if let Some(ws) = self.ws.as_mut() {
                     ws.run_confirmed(tab, sql, fx);
+                }
+            }
+            Then::Import(req) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.start_import(req, true, fx);
+                }
+            }
+            Then::Restore(sql) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.start_restore(sql, true, fx);
                 }
             }
             Then::Discard(tab) => {
@@ -1343,11 +1476,21 @@ impl App {
             self.value_mouse(m, fx);
             return;
         }
+        if matches!(self.dialog, Some(Dialog::File(_))) {
+            if is_down {
+                let size = self.size;
+                if let Some(Dialog::File(d)) = self.dialog.as_mut() {
+                    let out = d.click(x, y, size);
+                    self.file_out(out, fx);
+                }
+            }
+            return;
+        }
         if self.dialog.is_some() {
             if is_down {
                 self.dialog_click(x, y, fx);
-            } else if let (Some(Dialog::Review { conn, statements, yes, scroll, .. }), MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) = (&self.dialog, m.kind) {
-                let v = review_view(self.size, conn, statements, yes, *scroll);
+            } else if let (Some(Dialog::Review { conn, statements, yes, scroll, head, .. }), MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) = (&self.dialog, m.kind) {
+                let v = review_view(self.size, conn, statements, yes, *scroll, head.as_deref());
                 let d: isize = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
                 let to = (v.scroll as isize + d).clamp(0, v.max_scroll as isize) as usize;
                 if let Some(Dialog::Review { scroll, .. }) = self.dialog.as_mut() {
@@ -1490,7 +1633,9 @@ impl App {
                 self.busy = None;
                 match res {
                     Ok(o) => {
-                        self.ws = Some(Workspace::new(o));
+                        let mut ws = Workspace::new(o);
+                        ws.env = self.env.clone();
+                        self.ws = Some(ws);
                         self.screen = Screen::Workspace;
                     }
                     Err(e) => {
@@ -1531,6 +1676,9 @@ impl App {
             // The answer of a workspace that is gone says nothing the user can act on.
             Msg::Failed { gen, message } => {
                 self.busy = None;
+                if let Some(ws) = self.ws.as_mut().filter(|w| Some(w.gen) == gen) {
+                    ws.end_job();
+                }
                 if gen.is_none_or(|g| self.ws.as_ref().is_some_and(|w| w.gen == g)) {
                     fx.dialog = Some(Dialog::Message { title: "Error".into(), lines: vec![message] });
                 }
@@ -1568,6 +1716,47 @@ impl App {
             Msg::Query { gen, tab, seq, res } => {
                 if let Some(ws) = self.live(gen) {
                     ws.on_query(tab, seq, res, &mut fx);
+                }
+            }
+            Msg::Exported { gen, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_exported(res, &mut fx);
+                }
+            }
+            Msg::BackedUp { gen, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_backed_up(res, &mut fx);
+                }
+            }
+            Msg::Tables { gen, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_tables(res, &mut fx);
+                }
+            }
+            Msg::FileRead { gen, file, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_file_read(file, res, &mut fx);
+                }
+            }
+            Msg::Imported { gen, req, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_imported(req, res, &mut fx);
+                }
+            }
+            Msg::Restored { gen, sql, res } => {
+                if let Some(ws) = self.live(gen) {
+                    ws.on_restored(sql, res, &mut fx);
+                }
+            }
+            // The columns an open import preview waits for. They go into that dialog in place;
+            // an answer for a preview that is gone (or another dialog) changes nothing.
+            Msg::Structure { gen, seq, table, res } => {
+                if self.ws.as_ref().is_some_and(|w| w.gen == gen) {
+                    if let Some(Dialog::File(f)) = self.dialog.as_mut() {
+                        if let FileDlg::Import(d) = f.as_mut() {
+                            d.on_columns(seq, &table, res.map_err(|e| e.message));
+                        }
+                    }
                 }
             }
         }

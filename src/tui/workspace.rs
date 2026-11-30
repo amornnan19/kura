@@ -3,6 +3,7 @@
 //! a status line, a dialog to open); nothing here touches the database.
 
 use super::app::{Action, Dialog, Fx, Then, ValueDlg, ValueTarget};
+use super::wsfiles::FileEnv;
 use super::model::*;
 use super::widgets::*;
 use crate::core::CoreError;
@@ -60,6 +61,8 @@ pub fn geo(size: Rect, left_user: Option<u16>) -> WsGeo {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TopBtn {
+    Backup,
+    Restore,
     Safe,
     Disconnect,
     Help,
@@ -75,12 +78,15 @@ pub enum DBtn {
     Del,
     Commit,
     Discard,
+    Export,
+    Import,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SBtn {
     Run,
     RunAll,
+    Export,
     PrevResult,
     NextResult,
 }
@@ -125,7 +131,18 @@ pub fn sql_geo(c: Rect) -> SqlGeo {
 }
 
 pub fn top_buttons(top: Rect, safe_label: &str) -> Vec<Placed<TopBtn>> {
-    buttons_right(top.x, top.y, top.x + top.width, &[(safe_label, TopBtn::Safe), ("Disconnect", TopBtn::Disconnect), ("?", TopBtn::Help)])
+    let mut items = vec![(safe_label, TopBtn::Safe), ("Disconnect", TopBtn::Disconnect), ("?", TopBtn::Help)];
+    // Backup and Restore only where the connection name still has room; Ctrl+B and Ctrl+L work anywhere.
+    if top.width >= 76 {
+        items.splice(0..0, [("Backup", TopBtn::Backup), ("Restore", TopBtn::Restore)]);
+    }
+    buttons_right(top.x, top.y, top.x + top.width, &items)
+}
+
+/// The `[Import]` button in the header of the tables pane, when the pane is wide enough for it.
+pub fn import_button(left: Rect) -> Option<Placed<()>> {
+    let b = buttons_right(left.x, left.y, left.x + left.width, &[("Import", ())]).into_iter().next()?;
+    (b.rect.x >= left.x + 13).then_some(b)
 }
 
 pub fn data_buttons(g: &DataGeo, pending: usize) -> (Vec<Placed<DBtn>>, Vec<Placed<DBtn>>) {
@@ -140,12 +157,18 @@ pub fn data_buttons(g: &DataGeo, pending: usize) -> (Vec<Placed<DBtn>>, Vec<Plac
         (false, n) => format!("Commit ^S ({n})"),
     };
     let (add, del) = if narrow { ("+", "-") } else { ("+ Row", "- Row") };
-    let two = buttons(g.tb2.x, g.tb2.y, g.tb2.x + g.tb2.width, &[(commit.as_str(), DBtn::Commit), ("Discard", DBtn::Discard), (add, DBtn::Add), (del, DBtn::Del)]);
+    let export = if narrow { "Export" } else { "Export ^X" };
+    let two = buttons(
+        g.tb2.x,
+        g.tb2.y,
+        g.tb2.x + g.tb2.width,
+        &[(commit.as_str(), DBtn::Commit), ("Discard", DBtn::Discard), (add, DBtn::Add), (del, DBtn::Del), (export, DBtn::Export), ("Import", DBtn::Import)],
+    );
     (one, two)
 }
 
 pub fn sql_buttons(g: &SqlGeo, results: usize) -> (Vec<Placed<SBtn>>, Vec<Placed<SBtn>>) {
-    let run = buttons(g.toolbar.x, g.toolbar.y, g.toolbar.x + g.toolbar.width, &[("Run F5", SBtn::Run), ("Run all F6", SBtn::RunAll)]);
+    let run = buttons(g.toolbar.x, g.toolbar.y, g.toolbar.x + g.toolbar.width, &[("Run F5", SBtn::Run), ("Run all F6", SBtn::RunAll), ("Export ^X", SBtn::Export)]);
     let nav = if results > 1 {
         buttons(g.res_head.x, g.res_head.y, g.res_head.x + g.res_head.width, &[("‹", SBtn::PrevResult), ("›", SBtn::NextResult)])
     } else {
@@ -277,6 +300,8 @@ pub struct DataTab {
     pub added: Vec<BTreeMap<usize, Option<String>>>,
     pub deleted: BTreeSet<usize>,
     pub editor: Option<CellEditor>,
+    /// A file job (export, import, backup, restore) runs: the tab does not touch the database.
+    pub locked: bool,
 }
 
 impl DataTab {
@@ -310,6 +335,7 @@ impl DataTab {
             added: Vec::new(),
             deleted: BTreeSet::new(),
             editor: None,
+            locked: false,
         }
     }
 
@@ -346,6 +372,13 @@ impl DataTab {
             self.edits.contains_key(&(r, c))
         } else {
             self.added.get(r - self.rows.len()).is_some_and(|m| m.contains_key(&c))
+        }
+    }
+
+    /// Load the page again when nothing else is going on (after an import or a restore).
+    pub(super) fn reload_quietly(&mut self, conn: &str, fx: &mut Fx) {
+        if !self.loading && !self.committing {
+            self.request(conn, self.page, fx);
         }
     }
 
@@ -394,7 +427,7 @@ impl DataTab {
 
     /// True (with a status message) while a load or a commit is in flight.
     pub fn busy(&self, fx: &mut Fx) -> bool {
-        if self.loading || self.committing {
+        if self.loading || self.committing || self.locked {
             fx.warn(BUSY);
             true
         } else {
@@ -852,6 +885,8 @@ pub struct SqlTab {
     pub cur: (usize, usize),
     /// What was last sent, kept so a Safe Mode confirmation can send the same text again.
     pub last_sql: String,
+    /// A file job runs: the tab does not touch the database.
+    pub locked: bool,
 }
 
 impl SqlTab {
@@ -877,6 +912,7 @@ impl SqlTab {
             col_off: 0,
             cur: (0, 0),
             last_sql: String::new(),
+            locked: false,
         }
     }
 
@@ -912,7 +948,7 @@ impl SqlTab {
             fx.note("Nothing to run");
             return;
         }
-        if self.running {
+        if self.running || self.locked {
             fx.warn(BUSY);
             return;
         }
@@ -1085,6 +1121,9 @@ pub struct Workspace {
     pub left_user: Option<u16>,
     pub drag: bool,
     sql_count: u64,
+    /// What the running file job is called, while one runs.
+    pub job: Option<String>,
+    pub env: FileEnv,
 }
 
 fn ctrl(k: &KeyEvent) -> bool {
@@ -1106,6 +1145,8 @@ impl Workspace {
             left_user: None,
             drag: false,
             sql_count: 0,
+            job: None,
+            env: FileEnv::system(),
         }
     }
 
@@ -1162,6 +1203,7 @@ impl Workspace {
             return;
         }
         let mut t = DataTab::new(next_id(), self.gen, entry);
+        t.locked = self.job.is_some();
         t.request(&self.conn.conn.id.clone(), 0, fx);
         self.tabs.push(Tab::Data(Box::new(t)));
         self.active = self.tabs.len() - 1;
@@ -1169,7 +1211,9 @@ impl Workspace {
 
     pub fn new_sql(&mut self) {
         self.sql_count += 1;
-        self.tabs.push(Tab::Sql(Box::new(SqlTab::new(next_id(), self.gen, self.sql_count))));
+        let mut t = SqlTab::new(next_id(), self.gen, self.sql_count);
+        t.locked = self.job.is_some();
+        self.tabs.push(Tab::Sql(Box::new(t)));
         self.active = self.tabs.len() - 1;
         self.focus = Focus::Content;
     }
@@ -1313,6 +1357,7 @@ impl Workspace {
                         yes: "Run".into(),
                         then: Then::RunSql(tab, s.last_sql.clone()),
                         scroll: 0,
+                        head: None,
                     });
                 } else {
                     s.error = Some(e.message);
@@ -1355,6 +1400,7 @@ impl Workspace {
                             yes: "Run".into(),
                             then: Then::Commit { tab, changes },
                             scroll: 0,
+                            head: None,
                         })
                     }
                     None => {
@@ -1449,6 +1495,12 @@ impl Workspace {
             KeyCode::Char('t') if c && !self.cell_or_filter_open() => return self.open_safe(fx),
             KeyCode::Char('w') if c && !self.typing() => return self.close_tab(self.active, fx),
             KeyCode::Tab | KeyCode::BackTab if !self.cell_or_filter_open() => return self.cycle_focus(),
+            // File features. In the SQL editor Ctrl+X still cuts a selection and Ctrl+B is the
+            // cursor; Ctrl+I is Tab in a terminal, so import is Ctrl+O.
+            KeyCode::Char('x') if c && (!self.typing() || self.sql_has_no_selection()) => return self.export_key(fx),
+            KeyCode::Char('o' | 'i') if c && !self.cell_or_filter_open() => return self.import_key(fx),
+            KeyCode::Char('b') if c && !self.typing() => return self.backup_key(fx),
+            KeyCode::Char('l') if c && !self.typing() => return self.restore_key(fx),
             KeyCode::Char('s') if c => return self.commit_key(&conn, fx),
             KeyCode::Char('z') if c => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
@@ -1487,6 +1539,11 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// True in a SQL editor with nothing selected, where Ctrl+X has nothing to cut.
+    fn sql_has_no_selection(&self) -> bool {
+        matches!(self.tab(), Some(Tab::Sql(s)) if s.focus == SqlFocus::Editor && s.ta.selection_range().is_none())
     }
 
     fn cell_or_filter_open(&self) -> bool {
@@ -1548,6 +1605,8 @@ impl Workspace {
                     let placed = top_buttons(g.top, self.safe_label());
                     match hit(&placed, x, y) {
                         Some(TopBtn::Safe) => self.open_safe(fx),
+                        Some(TopBtn::Backup) => self.backup_key(fx),
+                        Some(TopBtn::Restore) => self.restore_key(fx),
                         Some(TopBtn::Disconnect) => fx.disconnect = true,
                         Some(TopBtn::Help) => fx.help = true,
                         None => {}
@@ -1556,6 +1615,9 @@ impl Workspace {
                     self.drag = true;
                 } else if contains(g.left, x, y) {
                     self.focus = Focus::Tables;
+                    if y == g.left.y && import_button(g.left).is_some_and(|b| contains(b.rect, x, y)) {
+                        self.import_key(fx);
+                    }
                     if y > g.left.y {
                         let i = self.tscroll + (y - g.left.y - 1) as usize;
                         if i < self.tables.len() {
@@ -1575,8 +1637,16 @@ impl Workspace {
                 } else if contains(g.content, x, y) {
                     self.focus = Focus::Content;
                     match self.tabs.get_mut(self.active) {
-                        Some(Tab::Data(d)) => data_click(d, x, y, g.content, double, &conn, fx),
-                        Some(Tab::Sql(s)) => sql_click(s, x, y, g.content, &conn, fx),
+                        Some(Tab::Data(d)) => match data_click(d, x, y, g.content, double, &conn, fx) {
+                            Some(DBtn::Export) => self.export_key(fx),
+                            Some(DBtn::Import) => self.import_key(fx),
+                            _ => {}
+                        },
+                        Some(Tab::Sql(s)) => {
+                            if sql_click(s, x, y, g.content, &conn, fx) == Some(SBtn::Export) {
+                                self.export_key(fx);
+                            }
+                        }
                         None => {}
                     }
                 }
@@ -1698,7 +1768,8 @@ fn data_key(d: &mut DataTab, k: KeyEvent, content: Rect, conn: &str, fx: &mut Fx
     }
 }
 
-fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn: &str, fx: &mut Fx) {
+/// Handles a click in the data tab; the Export and Import buttons are the workspace's, so they are returned.
+fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn: &str, fx: &mut Fx) -> Option<DBtn> {
     let g = data_geo(content);
     let (one, two) = data_buttons(&g, d.pending());
     if contains(g.tb1, x, y) || contains(g.tb2, x, y) {
@@ -1720,9 +1791,10 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
             Some(DBtn::Del) => d.delete_row(fx),
             Some(DBtn::Commit) => d.commit(conn, fx),
             Some(DBtn::Discard) => d.discard(fx),
+            Some(b @ (DBtn::Export | DBtn::Import)) => return Some(b),
             None => {}
         }
-        return;
+        return None;
     }
     if y == g.grid.y && contains(g.grid, x, y) {
         // Header: sort by the column under the click.
@@ -1736,11 +1808,12 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
             d.cur.1 = c;
             d.toggle_sort(c, conn, fx);
         }
-        return;
+        return None;
     }
     if let Some(r) = d.editor.as_ref().and_then(|ed| editor_rect(d, g.grid, ed)).and_then(|r| editor_split(r).1) {
         if contains(r, x, y) {
-            return d.editor_to_value(None, fx);
+            d.editor_to_value(None, fx);
+            return None;
         }
     }
     if let Some((r, c)) = d.cell_at(g.grid, x, y) {
@@ -1753,6 +1826,7 @@ fn data_click(d: &mut DataTab, x: u16, y: u16, content: Rect, double: bool, conn
             d.start_edit(fx);
         }
     }
+    None
 }
 
 /// Returns true when the key asks to leave the tab for the tables pane.
@@ -1784,13 +1858,15 @@ fn sql_key(s: &mut SqlTab, k: KeyEvent, content: Rect, fx: &mut Fx) -> bool {
     false
 }
 
-fn sql_click(s: &mut SqlTab, x: u16, y: u16, content: Rect, conn: &str, fx: &mut Fx) {
+/// Handles a click in the SQL tab; the Export button is the workspace's, so it is returned.
+fn sql_click(s: &mut SqlTab, x: u16, y: u16, content: Rect, conn: &str, fx: &mut Fx) -> Option<SBtn> {
     let g = sql_geo(content);
     let (run, nav) = sql_buttons(&g, s.results.len());
     if contains(g.toolbar, x, y) {
         match hit(&run, x, y) {
             Some(SBtn::Run) => s.run(conn, false, false, None, fx),
             Some(SBtn::RunAll) => s.run(conn, true, false, None, fx),
+            Some(SBtn::Export) => return Some(SBtn::Export),
             _ => {}
         }
     } else if contains(g.res_head, x, y) {
@@ -1811,4 +1887,5 @@ fn sql_click(s: &mut SqlTab, x: u16, y: u16, content: Rect, conn: &str, fx: &mut
             s.cur = cell;
         }
     }
+    None
 }

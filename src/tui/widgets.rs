@@ -165,6 +165,7 @@ pub fn digits(n: usize) -> u16 {
 }
 
 /// A one-line text field (search box, form field, filter line, cell editor).
+#[derive(Clone)]
 pub struct LineEdit {
     pub ta: TextArea<'static>,
 }

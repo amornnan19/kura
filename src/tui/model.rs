@@ -112,6 +112,51 @@ pub struct SafeSet {
     pub safe_mode: u8,
 }
 
+/// A table read for export: every row that matched, up to `cap`.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct TableData {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub cap: u64,
+}
+
+/// The tables of a connection, from `Core::tables`.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct TableList {
+    pub tables: Vec<TableEntry>,
+}
+
+/// The columns of a table, from `Core::table_structure`.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Structure {
+    pub columns: Vec<Col>,
+}
+
+/// What an import or a restore returns: how much ran, and the tables as they are now.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Ran {
+    #[serde(default)]
+    pub rows: u64,
+    #[serde(default)]
+    pub statements: u64,
+    #[serde(default)]
+    pub ms: u64,
+    #[serde(default)]
+    pub tables: Vec<TableEntry>,
+}
+
+/// A file the app wrote: where, how big, how many rows, and the row cap when the data was cut by it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    pub path: String,
+    pub bytes: usize,
+    pub rows: usize,
+    pub cap: Option<u64>,
+}
+
 /// One edit queued on a data tab. Turned into the JSON `Core::commit` takes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChangeSpec {
