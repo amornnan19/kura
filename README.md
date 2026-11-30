@@ -1,25 +1,12 @@
 # Kura (蔵)
 
-A local web database client for SQLite, PostgreSQL and MySQL/MariaDB.
-
-    cargo run --release            # starts on http://127.0.0.1:4649 and opens the browser
-    cargo run -- --demo            # also adds a small sample SQLite database
-    cargo run -- --port 5000 --no-open
-    cargo run -- --screenshot shots/now.png   # headless picture of the welcome page
-
-Connections and history live in `~/Library/Application Support/Kura` (or `--data-dir`).
-The server only listens on 127.0.0.1.
-
-Features: connections with groups, tags and Safe Mode (off / ask first / read only);
-table data with filters, sorting, inline edits and commit; structure editing; SQL editor;
-CSV/JSON export; CSV import; .sql backup and restore; sync between connections;
-query history; Catppuccin Frappé and Classic Dark themes; open workspaces in new windows.
+A terminal database client for SQLite, PostgreSQL and MySQL/MariaDB.
 
 ## Install
 
     make install        # builds a release binary into ~/.cargo/bin/kura
-    kura                # web UI, from any folder
-    kura tui            # terminal UI
+    kura                # the terminal UI, from any folder
+    kura --demo         # also adds a small sample SQLite database
     kura update         # pull the latest code into the source folder and reinstall
     kura update --no-pull   # reinstall what is in the source folder now (e.g. local edits)
     kura --version      # version and the git commit it was built from
@@ -27,19 +14,19 @@ query history; Catppuccin Frappé and Classic Dark themes; open workspaces in ne
 `kura update` rebuilds from the folder `make install` was run in. It pulls only when that folder
 is a clean git checkout with an upstream; with local changes it builds what is there. If you move
 the source folder, run `make install` again from the new place. `make uninstall` removes the binary.
-The installed `kura` keeps its data in `~/Library/Application Support/Kura` (use `--data-dir` to pick
-another folder; `make tui` / `make web` keep using `.kura-dev`).
+Connections and history live in `~/Library/Application Support/Kura`; use `--data-dir DIR` to pick
+another folder (`make tui` uses `.kura-dev`).
+
+The web UI was removed in 0.2.0 (so were `--port`, `--no-open` and `--screenshot`); `kura tui` still works as
+another name for `kura`.
 
 ## Terminal UI
 
-    cargo run -- tui                       # same saved connections as the web UI
-    cargo run -- tui --data-dir ./data     # another data folder
-    cargo run -- tui --demo                # also adds the sample SQLite database
-
-`kura tui` opens a keyboard and mouse driven interface in the terminal. It does not start
-the web server and works on the same saved connections, Safe Mode levels and history as the
-web UI; the same rules apply (Safe Mode, read-only connections, primary-key checks on commit).
-A web server and a terminal UI can run on one data folder at the same time.
+`kura` opens a keyboard and mouse driven interface: connections with groups, tags and Safe Mode
+(off / ask first / read only), table data with filters, sorting, inline edits and commit, structure
+editing, a SQL editor, CSV/JSON export, CSV import, `.sql` backup and restore and sync between
+connections. Safe Mode, read-only connections and primary-key checks on commit
+always apply. Two terminal UIs can run on one data folder at the same time.
 
 Keys (press `?` for the list in the app):
 
@@ -105,8 +92,9 @@ other noncommercial use. Commercial use is not permitted.
     make help        # every task
     make dev         # start Postgres + MySQL in Docker, seed them, save both connections
     make tui         # terminal UI on the dev data folder (.kura-dev)
-    make web         # web UI on http://127.0.0.1:4649 with the same data
     make check       # clippy + tests
     make db-down     # remove the test containers
 
 The test databases listen on 127.0.0.1 only (Postgres 15432, MySQL 13306, password `kura-dev`).
+`kura add-connection` (hidden from `--help` apart from one line) saves a connection from the command
+line; `make dev` uses it and passes the password through an environment variable.

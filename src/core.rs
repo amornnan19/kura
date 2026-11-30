@@ -1,5 +1,5 @@
 //! Kura's rules, independent of any front end: Safe Mode, read-only pools, key checks on
-//! commit, password handling, history and the open sessions. The web server calls these
+//! commit, password handling, history and the open sessions. The terminal UI calls these
 //! methods; so can any other front end.
 
 use crate::{db, ops, store};
@@ -309,6 +309,7 @@ impl Core {
         Ok(json!({ "ok": true }))
     }
 
+    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn group_action(&self, name: &str, rename_to: Option<String>, delete: bool) -> CoreResult {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -543,17 +544,20 @@ impl Core {
 
     // ------------------------------------------------------------ history and demo
 
+    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn history(&self) -> CoreResult {
         let mut h = self.store.history()?;
         h.reverse();
         Ok(json!({ "history": h }))
     }
 
+    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn clear_history(&self) -> CoreResult {
         self.store.clear_history()?;
         Ok(json!({ "ok": true }))
     }
 
+    #[allow(dead_code)] // part of Core's API; the terminal UI does not use it yet
     pub async fn demo(&self) -> CoreResult {
         let id = seed_demo(&self.store).await?;
         Ok(json!({ "id": id }))

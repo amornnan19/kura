@@ -66,7 +66,7 @@ pub struct Store {
 }
 
 /// Both locks of a write: the in-process mutex and an advisory lock on `<dir>/.lock`, so a
-/// second Kura process (web and terminal UI on one folder) cannot interleave its own
+/// second Kura process (two terminal UIs on one folder) cannot interleave its own
 /// load-change-save. The file lock is released when this is dropped.
 struct WriteGuard<'a> {
     file: std::fs::File,
@@ -217,6 +217,7 @@ impl Store {
 
     /// Query history. A file that does not parse is moved aside and history starts over;
     /// any other read error is returned and the file is left alone.
+    #[allow(dead_code)] // reached through Core::history, which the terminal UI does not call yet
     pub fn history(&self) -> anyhow::Result<Vec<HistoryEntry>> {
         let _guard = self.guard();
         self.history_locked()
@@ -264,6 +265,7 @@ impl Store {
         self.write_json("history.json", &all)
     }
 
+    #[allow(dead_code)] // reached through Core::history, which the terminal UI does not call yet
     pub fn clear_history(&self) -> anyhow::Result<()> {
         let _guard = self.write_guard()?;
         self.write_json("history.json", &Vec::<HistoryEntry>::new())
