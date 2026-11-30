@@ -159,8 +159,8 @@ fn draw_connections(f: &mut Frame, app: &App) {
                     let room = (tag_x - target_x - 1) as usize;
                     // A path matters at its end, so a long one is cut from the left.
                     let target = match c.driver.as_str() {
-                        "sqlite" => format!("sqlite  {}", truncate_left(&one_line(&c.file), room.saturating_sub(8))),
-                        d => format!("{d:<8}{}{}{}", c.host, c.port.map(|p| format!(":{p}")).unwrap_or_default(), if c.database.is_empty() { String::new() } else { format!("/{}", c.database) }),
+                        "sqlite" => format!("{:<9}{}", "sqlite", truncate_left(&one_line(&c.file), room.saturating_sub(9))),
+                        d => format!("{d:<9}{}{}{}", if c.host.is_empty() { "127.0.0.1" } else { &c.host }, c.port.map(|p| format!(":{p}")).unwrap_or_default(), if c.database.is_empty() { String::new() } else { format!("/{}", c.database) }),
                     };
                     put(f, target_x, y, &one_line(&target), room, Style::default().fg(SUBTEXT).bg(bg));
                 }

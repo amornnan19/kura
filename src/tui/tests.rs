@@ -263,6 +263,7 @@ fn delete_asks_first() {
 fn new_connection_form_builds_a_postgres_connection_and_masks_the_password() {
     let mut app = new_app(100, 30);
     app.handle(ch('n'));
+    app.handle(key(KeyCode::Down)); // the form starts on Driver; move to Name
     let f = app.form.as_ref().unwrap();
     assert_eq!(f.current(), Field::Name);
     for c in "Prod DB".chars() {
@@ -307,6 +308,7 @@ fn new_connection_form_builds_a_postgres_connection_and_masks_the_password() {
 fn form_rejects_a_bad_port_and_an_empty_sqlite_file() {
     let mut app = new_app(100, 30);
     app.handle(ch('n'));
+    app.handle(key(KeyCode::Down)); // the form starts on Driver; move to Name
     assert!(app.handle(key(KeyCode::Enter)).is_empty());
     assert!(app.form.as_ref().unwrap().message.as_ref().unwrap().0.contains("SQLite file"));
     app.handle(key(KeyCode::Up));
@@ -347,6 +349,7 @@ fn editing_a_connection_leaves_the_password_box_empty_so_core_keeps_it() {
 fn clicking_form_buttons_saves_and_cancels() {
     let mut app = new_app(100, 30);
     app.handle(ch('n'));
+    app.handle(key(KeyCode::Down)); // the form starts on Driver; move to Name
     app.handle(ch('x'));
     app.handle(key(KeyCode::Down));
     for c in "/tmp/x.db".chars() {
@@ -1149,6 +1152,7 @@ async fn saving_testing_and_deleting_connections_go_through_core() {
     let file = dir.join("x.sqlite");
     std::fs::write(&file, b"").unwrap();
     app.handle(ch('n'));
+    app.handle(key(KeyCode::Down)); // the form starts on Driver; move to Name
     app.handle(ch('M'));
     app.handle(key(KeyCode::Down));
     type_text(&mut app, &file.to_string_lossy());
@@ -1479,6 +1483,7 @@ fn paste_goes_into_the_focused_field_as_text() {
     // a form field
     app.handle(key(KeyCode::Esc));
     app.handle(ch('n'));
+    app.handle(key(KeyCode::Down)); // the form starts on Driver; move to Name
     app.handle(Event::Paste("Name\nwith break".into()));
     assert_eq!(app.form.as_ref().unwrap().name.text(), "Name with break");
 }
@@ -2538,4 +2543,42 @@ fn up_and_down_scroll_a_read_only_box_by_one_line() {
     render(&app);
     assert_eq!(value_dlg(&app).ta.scroll_offset().0, 1);
     assert_eq!(value_dlg(&app).text(), lorem(300));
+}
+
+#[test]
+fn a_new_connection_form_starts_on_the_driver_and_saves_the_shown_host() {
+    let mut app = new_app(100, 30);
+    app.handle(ch('n'));
+    let f = app.form.as_mut().expect("form open");
+    assert_eq!(f.current(), Field::Driver);
+    f.driver = 1; // postgres
+    let c = f.to_connection().expect("valid form");
+    assert_eq!(c.host, "127.0.0.1");
+}
+
+#[test]
+fn editing_a_connection_starts_on_the_name_and_keeps_an_empty_stored_host() {
+    let mut app = App::new(Rect::new(0, 0, 100, 30));
+    let mut c = conn("p", "Pg", "local", "");
+    c["driver"] = json!("postgres");
+    c["host"] = json!("");
+    c["port"] = json!(5432);
+    app.on_msg(list(vec![c], &[]));
+    app.handle(ch('e'));
+    let f = app.form.as_ref().expect("form open");
+    assert_eq!(f.current(), Field::Name);
+    assert_eq!(f.to_connection().expect("valid form").host, "");
+}
+
+#[test]
+fn the_driver_and_address_columns_do_not_run_together() {
+    let mut app = App::new(Rect::new(0, 0, 100, 12));
+    let mut c = conn("p", "Pg", "local", "");
+    c["driver"] = json!("postgres");
+    c["host"] = json!("");
+    c["port"] = json!(16601);
+    c["database"] = json!("kura");
+    app.on_msg(list(vec![c], &[]));
+    let s = screen(&app);
+    assert!(s.contains("postgres 127.0.0.1:16601/kura"), "{s}");
 }

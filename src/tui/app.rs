@@ -453,7 +453,8 @@ impl ConnForm {
             database: LineEdit::new(""),
             file: LineEdit::new(""),
             group: LineEdit::new(""),
-            focus: 1,
+            // A new connection starts on the driver: it decides which fields follow.
+            focus: 0,
             message: None,
             busy: false,
         }
@@ -475,6 +476,8 @@ impl ConnForm {
         f.database = LineEdit::new(&c.database);
         f.file = LineEdit::new(&c.file);
         f.group = LineEdit::new(&c.group);
+        // Editing keeps the driver; start on the name.
+        f.focus = 1;
         f
     }
 
@@ -571,6 +574,11 @@ impl ConnForm {
             }
         } else {
             c.host = self.host.text().trim().to_string();
+            // The form shows 127.0.0.1 as the default; a new connection saves what it shows. An
+            // edited one keeps its stored value, so its saved password still matches its target.
+            if c.host.is_empty() && self.id.is_none() {
+                c.host = "127.0.0.1".into();
+            }
             c.user = self.user.text();
             c.password = self.password.text();
             c.database = self.database.text();
